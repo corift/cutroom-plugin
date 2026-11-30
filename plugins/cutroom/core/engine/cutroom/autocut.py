@@ -23,7 +23,8 @@ edit.json:
   hook_seconds  how long the hook shows (default 3.2)
   template   a named look from TEMPLATES; setting it replaces captions.style, pace, zoom and format
 """
-import difflib, functools, hashlib, json, os, re, subprocess, sys
+import difflib, functools, hashlib, json, os, re, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
@@ -102,33 +103,63 @@ def _display_size(media):
                                    "stream_side_data=rotation", "-of", "csv=p=0", media]).decode().strip().strip(",")
     return (h, w) if rot and abs(int(float(rot.split(",")[0]))) % 180 == 90 else (w, h)
 
+def _original(media):
+    probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                                "stream=width,height,codec_name,avg_frame_rate:stream_side_data=rotation",
+                                                "-of", "json", media]))
+    stream = (probe.get("streams") or [{}])[0]
+    num, _, den = (stream.get("avg_frame_rate") or "0/1").partition("/")
+    fps = round(float(num) / float(den), 2) if den and float(den) else 0
+    rotation = next((int(float(d["rotation"])) for d in stream.get("side_data_list", []) if "rotation" in d), 0)
+    return {"width": stream.get("width"), "height": stream.get("height"), "rotation": rotation,
+            "codec": stream.get("codec_name"), "fps": fps,
+            "bytes": os.path.getsize(media)}
+
 def _frame(size):
     w, h = size
     if h > w * 1.2: return 1080, 1920
     if w > h * 1.2: return 1920, 1080
     return 1080, 1080
 
+def _prepared(video, f, frame):
+    w, h = frame
+    st = os.stat(f)
+    key = hashlib.sha1(f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime_ns}:{w}x{h}:{FPS}".encode()).hexdigest()[:16]
+    folder = path(video, "prepared")
+    out = os.path.join(folder, f"{key}.mov")
+    if os.path.exists(out): return out
+    os.makedirs(folder, exist_ok=True)
+    tmp = os.path.join(folder, f"{key}.{os.getpid()}.part.mov")
+    silent = [] if _has_audio(f) else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f, *silent, "-map", "0:v:0", "-map", "1:a" if silent else "0:a:0",
+                    "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={FPS},setsar=1,format=yuv420p",
+                    *mezzanine((w, h)), "-video_track_timescale", str(FPS * 100), "-af", "aresample=48000,aformat=channel_layouts=stereo,apad",
+                    "-t", f"{probe_duration(f):.3f}", "-c:a", "pcm_s16le", tmp], check=True)
+    os.replace(tmp, out)
+    return out
+
 def join(video):
-    """Every clip scaled to one frame size and frame rate and joined into edit/source.mp4. Returns the clip table."""
+    """Every clip scaled to one frame size and frame rate and joined into edit/source.mp4. Returns the clip table.
+    Clips are prepared one per ffmpeg process, several at once, and kept in edit/prepared so a retry resumes."""
     files = clips(video)
     if not files: raise SystemExit("no clips: add video files to clips/ first")
-    w, h = _frame(_display_size(files[0]))
-    inputs, parts, table, t = [], [], [], 0.0
-    for i, f in enumerate(files):
-        inputs += ["-i", f]
-        d = probe_duration(f)
-        parts.append(f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={FPS},setsar=1,format=yuv420p[v{i}]")
-        if _has_audio(f):
-            parts.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}]")
-        else:
-            parts.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{d}[a{i}]")
-        table.append({"name": os.path.basename(f), "start": round(t, 3), "duration": round(d, 3)})
+    frame = _frame(_display_size(files[0]))
+    workers = max(1, min(len(files), (os.cpu_count() or 4) // 2))
+    with ThreadPoolExecutor(workers) as pool:
+        prepared = list(pool.map(lambda f: _prepared(video, f, frame), files))
+    table, t = [], 0.0
+    for f, p in zip(files, prepared):
+        d = probe_duration(p)
+        table.append({"name": os.path.basename(f), "start": round(t, 3), "duration": round(d, 3), "original": _original(f)})
         t += d
-    parts.append("".join(f"[v{i}][a{i}]" for i in range(len(files))) + f"concat=n={len(files)}:v=1:a=1[v][a]")
-    os.makedirs(edit_dir(video), exist_ok=True)
+    listing = path(video, "prepared.txt")
+    with open(listing, "w") as fh:
+        fh.writelines(f"file '{os.path.abspath(p)}'\n" for p in prepared)
     out = path(video, "source.mp4")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]",
-                    *mezzanine((w, h)), "-c:a", "aac", "-b:a", "256k", out], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing, "-c:v", "copy",
+                    "-c:a", "aac", "-b:a", "256k", "-video_track_timescale", str(FPS * 100), out], check=True)
+    shutil.rmtree(path(video, "prepared"), ignore_errors=True)
+    os.remove(listing)
     write(video, "clips.json", table)
     return table
 
@@ -212,8 +243,14 @@ def restarts(words):
 def ingest(video, first=None):
     """Join and transcribe the clips. `first` is a patch applied only when this folder has no edit yet."""
     fresh = read(video, "edit.json") is None
-    table = join(video)
-    res = cp.transcribe(path(video, "source.mp4"), path(video, "transcript.json"))
+    source, heard = path(video, "source.mp4"), path(video, "transcript.json")
+    table = read(video, "clips.json", [])
+    if not os.path.exists(source) or [c["name"] for c in table] != [os.path.basename(f) for f in clips(video)]:
+        table = join(video)
+    if os.path.exists(heard) and os.path.getmtime(heard) >= os.path.getmtime(source):
+        res = read(video, "transcript.json")
+    else:
+        res = cp.transcribe(source, heard)
     sentences = sentences_of(res["words"], table)
     write(video, "sentences.json", sentences)
     auto = retakes(sentences)
@@ -265,7 +302,7 @@ def status(video):
     names = [os.path.basename(f) for f in clips(video)]
     latest = f"cut_v{renders[-1]}.mp4" if renders and os.path.exists(path(video, f"cut_v{renders[-1]}.mp4")) else None
     planned = read(video, f"plan_v{renders[-1]}.json") if renders and not latest else None
-    return {"clips": names, "ingested": [c["name"] for c in table], "stale": names != [c["name"] for c in table],
+    return {"clips": names, "ingested": [c["name"] for c in table], "stale": names != [c["name"] for c in table] or (bool(names) and sentences is None),
             "sentences": len(sentences or []), "kept": round(kept_seconds(sentences, edit), 1) if sentences else 0,
             "footage": round(sum(c["duration"] for c in table), 1), "versions": renders, "latest": latest,
             "duration": round(probe_duration(path(video, latest)), 1) if latest else planned["duration"] if planned else 0,
@@ -746,4 +783,5 @@ def main(argv):
     return 0
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try: sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as e: sys.exit(f"{os.path.basename(str(e.cmd[0]))} exited with {e.returncode}")
