@@ -3,7 +3,7 @@
 The page holds the cut footage, the punch-in as a scale on it, the captions and the hook card, laid out with the
 same fonts, sizes and timings as the Pillow renderer in autocut.py, so either one makes the same video.
 """
-import html, json, os, re, shutil, subprocess, sys
+import html, json, os, re, shutil, subprocess, sys, threading, time
 
 from . import brand, captions as cap, core
 from .core import FPS
@@ -467,6 +467,26 @@ def write(home, look, base, matte=None, graphics=None):
     with open(os.path.join(home, "hyperframes.json"), "w") as f:
         json.dump({"paths": {"blocks": "compositions", "assets": "assets"}, "media": {"autoProxy": True}}, f, indent=2)
     return layers
+
+
+def stage(home, made):
+    out = os.path.join(os.path.dirname(os.path.abspath(home)), "live")
+    os.makedirs(out, exist_ok=True)
+    stamp = os.path.join(out, "stamp.json")
+    if os.path.exists(stamp): os.remove(stamp)
+
+    def run():
+        done = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", os.path.join(home, "assets", "base.mp4"), "-vf",
+                               "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'", "-c:v", "libx264", "-preset", "veryfast",
+                               "-crf", "26", "-g", "30", "-pix_fmt", "yuv420p", "-threads", "2", "-c:a", "aac", "-b:a", "128k",
+                               "-movflags", "+faststart", os.path.join(out, "base.mp4")], stdin=subprocess.DEVNULL)
+        if done.returncode: return
+        with open(stamp + ".part", "w") as f: json.dump({**made, "stamp": int(time.time() * 1000)}, f)
+        os.replace(stamp + ".part", stamp)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
 
 
 def reason(lines):

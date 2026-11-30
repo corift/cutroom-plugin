@@ -662,6 +662,8 @@ def render(video):
         home = path(video, "cut")
         try:
             htmlcut.write(home, look, base, mask, graphics_of(video))
+            if os.environ.get("CUTROOM_STAGE"):
+                htmlcut.stage(home, {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)})
             htmlcut.render(home, out)
         except Exception as error:
             print(f"the html render failed, drawing with pillow instead: {error}", file=sys.stderr)
