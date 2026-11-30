@@ -1,6 +1,8 @@
 """Autocut: the whole edit as one small JSON file, so any model (or no model) can drive it.
 
-  python3 -m cutroom.autocut ingest VIDEO_DIR          clips/ -> edit/source.mp4, transcript, sentences, first edit.json
+  python3 -m cutroom.autocut ingest VIDEO_DIR          listen, then prepare
+  python3 -m cutroom.autocut listen VIDEO_DIR          clips/ -> edit/source.wav, transcript, sentences, first edit.json (seconds: no picture is decoded)
+  python3 -m cutroom.autocut prepare VIDEO_DIR         clips/ -> edit/source.mp4, the picture under that sound (waits if one is already running)
   python3 -m cutroom.autocut show VIDEO_DIR            the sentences with what is kept and cut, and the settings
   python3 -m cutroom.autocut set VIDEO_DIR '{"cut": [3], "keep": [5], "captions": {"style": "pop"}}'
   python3 -m cutroom.autocut render VIDEO_DIR          edit.json -> edit/cut_vN.mp4 (+ cut.script.md, storyboard.json)
@@ -23,7 +25,7 @@ edit.json:
   hook_seconds  how long the hook shows (default 3.2)
   template   a named look from TEMPLATES; setting it replaces captions.style, pace, zoom and format
 """
-import difflib, functools, hashlib, json, os, re, shutil, subprocess, sys
+import contextlib, difflib, fcntl, functools, hashlib, json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
@@ -121,47 +123,93 @@ def _frame(size):
     if w > h * 1.2: return 1920, 1080
     return 1080, 1080
 
-def _prepared(video, f, frame):
+def _prepared(video, f, frame, seconds):
     w, h = frame
     st = os.stat(f)
-    key = hashlib.sha1(f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime_ns}:{w}x{h}:{FPS}".encode()).hexdigest()[:16]
+    frames = round(seconds * FPS)
+    key = hashlib.sha1(f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime_ns}:{w}x{h}:{FPS}:{frames}".encode()).hexdigest()[:16]
     folder = path(video, "prepared")
-    out = os.path.join(folder, f"{key}.mov")
+    out = os.path.join(folder, f"{key}.mp4")
     if os.path.exists(out): return out
     os.makedirs(folder, exist_ok=True)
-    tmp = os.path.join(folder, f"{key}.{os.getpid()}.part.mov")
-    silent = [] if _has_audio(f) else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f, *silent, "-map", "0:v:0", "-map", "1:a" if silent else "0:a:0",
-                    "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={FPS},setsar=1,format=yuv420p",
-                    *mezzanine((w, h)), "-video_track_timescale", str(FPS * 100), "-af", "aresample=48000,aformat=channel_layouts=stereo,apad",
-                    "-t", f"{probe_duration(f):.3f}", "-c:a", "pcm_s16le", tmp], check=True)
+    tmp = os.path.join(folder, f"{key}.{os.getpid()}.part.mp4")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f, "-map", "0:v:0", "-an",
+                    "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={FPS},setsar=1,format=yuv420p,"
+                           "tpad=stop_mode=clone:stop_duration=2",
+                    "-frames:v", str(frames), *mezzanine((w, h)), "-video_track_timescale", str(FPS * 100), tmp], check=True)
     os.replace(tmp, out)
     return out
 
-def join(video):
-    """Every clip scaled to one frame size and frame rate and joined into edit/source.mp4. Returns the clip table.
-    Clips are prepared one per ffmpeg process, several at once, and kept in edit/prepared so a retry resumes."""
+def sound(video):
+    made = path(video, "source.wav")
+    return made if os.path.exists(made) else path(video, "source.mp4")
+
+def hear(video):
+    """The sound of every clip joined into edit/source.wav, each clip a whole number of frames long so the picture
+    prepared later lines up with it. Returns the clip table. No picture is decoded, so this takes seconds."""
     files = clips(video)
     if not files: raise SystemExit("no clips: add video files to clips/ first")
-    frame = _frame(_display_size(files[0]))
-    workers = max(1, min(len(files), (os.cpu_count() or 4) // 2))
-    with ThreadPoolExecutor(workers) as pool:
-        prepared = list(pool.map(lambda f: _prepared(video, f, frame), files))
-    table, t = [], 0.0
-    for f, p in zip(files, prepared):
-        d = probe_duration(p)
+    table, inputs, parts, t = [], [], [], 0.0
+    for i, f in enumerate(files):
+        frames = max(1, round(probe_duration(f) * FPS))
+        d = frames / FPS
+        inputs += ["-i", f] if _has_audio(f) else ["-f", "lavfi", "-t", f"{d:.6f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        parts.append(f"[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,"
+                     f"atrim=end_sample={frames * 48000 // FPS},asetpts=PTS-STARTPTS[a{i}]")
         table.append({"name": os.path.basename(f), "start": round(t, 3), "duration": round(d, 3), "original": _original(f)})
         t += d
-    listing = path(video, "prepared.txt")
-    with open(listing, "w") as fh:
-        fh.writelines(f"file '{os.path.abspath(p)}'\n" for p in prepared)
-    out = path(video, "source.mp4")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing, "-c:v", "copy",
-                    "-c:a", "aac", "-b:a", "256k", "-video_track_timescale", str(FPS * 100), out], check=True)
-    shutil.rmtree(path(video, "prepared"), ignore_errors=True)
-    os.remove(listing)
+    joined = "".join(f"[a{i}]" for i in range(len(files))) + f"concat=n={len(files)}:v=0:a=1[out]"
+    os.makedirs(edit_dir(video), exist_ok=True)
+    tmp = path(video, f"source.{os.getpid()}.part.wav")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join([*parts, joined]), "-map", "[out]",
+                    "-c:a", "pcm_s16le", tmp], check=True)
+    os.replace(tmp, path(video, "source.wav"))
     write(video, "clips.json", table)
     return table
+
+def _joined(table): return [[c["name"], c["duration"]] for c in table]
+
+def pictured(video):
+    if not os.path.exists(path(video, "source.mp4")): return False
+    if not os.path.exists(path(video, "source.wav")): return True
+    return read(video, "joined.json") == _joined(read(video, "clips.json", []))
+
+@contextlib.contextmanager
+def _alone(video):
+    os.makedirs(edit_dir(video), exist_ok=True)
+    with open(path(video, ".prepare.lock"), "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+def prepare(video):
+    """Every clip scaled to one frame size and frame rate and joined into edit/source.mp4 under the sound hear() made.
+    Clips are prepared one per ffmpeg process, several at once, and kept in edit/prepared so a retry resumes.
+    Only one runs per folder: a second call waits for the first and finds the work done."""
+    with _alone(video):
+        if pictured(video): return
+        files = clips(video)
+        table = read(video, "clips.json", [])
+        if not os.path.exists(path(video, "source.wav")) or [c["name"] for c in table] != [os.path.basename(f) for f in files]:
+            table = hear(video)
+        frame = _frame(_display_size(files[0]))
+        workers = max(1, min(len(files), (os.cpu_count() or 4) // 2))
+        os.makedirs(path(video, "prepared"), exist_ok=True)
+        voice = os.path.join(path(video, "prepared"), f"sound.{os.getpid()}.m4a")
+        with ThreadPoolExecutor(workers + 1) as pool:
+            voiced = pool.submit(subprocess.run, ["ffmpeg", "-y", "-v", "error", "-i", path(video, "source.wav"),
+                                                  "-c:a", "aac", "-b:a", "256k", voice], check=True)
+            prepared = list(pool.map(lambda pair: _prepared(video, pair[0], frame, pair[1]["duration"]), zip(files, table)))
+            voiced.result()
+        listing = path(video, "prepared.txt")
+        with open(listing, "w") as fh:
+            fh.writelines(f"file '{os.path.abspath(p)}'\n" for p in prepared)
+        tmp = path(video, f"source.{os.getpid()}.part.mp4")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing, "-i", voice,
+                        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-video_track_timescale", str(FPS * 100), tmp], check=True)
+        os.replace(tmp, path(video, "source.mp4"))
+        shutil.rmtree(path(video, "prepared"), ignore_errors=True)
+        os.remove(listing)
+        write(video, "joined.json", _joined(table))
 
 def _norm(word): return re.sub(r"[^a-z0-9']", "", word.lower())
 
@@ -240,17 +288,17 @@ def restarts(words):
             i += 1
     return trims
 
-def ingest(video, first=None):
-    """Join and transcribe the clips. `first` is a patch applied only when this folder has no edit yet."""
+def listen(video, first=None):
+    """Join the sound of the clips and transcribe it. `first` is a patch applied only when this folder has no edit yet."""
     fresh = read(video, "edit.json") is None
-    source, heard = path(video, "source.mp4"), path(video, "transcript.json")
+    heard = path(video, "transcript.json")
     table = read(video, "clips.json", [])
-    if not os.path.exists(source) or [c["name"] for c in table] != [os.path.basename(f) for f in clips(video)]:
-        table = join(video)
-    if os.path.exists(heard) and os.path.getmtime(heard) >= os.path.getmtime(source):
+    current = [c["name"] for c in table] == [os.path.basename(f) for f in clips(video)]
+    if not current or not os.path.exists(sound(video)): table = hear(video)
+    if os.path.exists(heard) and os.path.getmtime(heard) >= os.path.getmtime(sound(video)):
         res = read(video, "transcript.json")
     else:
-        res = cp.transcribe(source, heard)
+        res = cp.transcribe(sound(video), heard)
     sentences = sentences_of(res["words"], table)
     write(video, "sentences.json", sentences)
     auto = retakes(sentences)
@@ -262,6 +310,11 @@ def ingest(video, first=None):
     write(video, "edit.json", edit)
     if fresh and first: apply(video, first)
     return show(video)
+
+def ingest(video, first=None):
+    shown = listen(video, first)
+    prepare(video)
+    return shown
 
 # ------------------------------------------------------------------ show / set
 def _clock(t): return f"{int(t // 60)}:{t % 60:04.1f}"
@@ -302,7 +355,7 @@ def status(video):
     names = [os.path.basename(f) for f in clips(video)]
     latest = f"cut_v{renders[-1]}.mp4" if renders and os.path.exists(path(video, f"cut_v{renders[-1]}.mp4")) else None
     planned = read(video, f"plan_v{renders[-1]}.json") if renders and not latest else None
-    return {"clips": names, "ingested": [c["name"] for c in table], "stale": names != [c["name"] for c in table] or (bool(names) and sentences is None),
+    return {"clips": names, "ingested": [c["name"] for c in table], "pictured": pictured(video), "stale": names != [c["name"] for c in table] or (bool(names) and sentences is None),
             "sentences": len(sentences or []), "kept": round(kept_seconds(sentences, edit), 1) if sentences else 0,
             "footage": round(sum(c["duration"] for c in table), 1), "versions": renders, "latest": latest,
             "duration": round(probe_duration(path(video, latest)), 1) if latest else planned["duration"] if planned else 0,
@@ -440,7 +493,7 @@ def segments_of(video, edit):
     words = read(video, "transcript.json")["words"]
     keeps = keeps_of(sentences, words, edit)
     if not keeps: raise SystemExit("every sentence is cut: keep at least one")
-    env, thresh = cp.speech_env(path(video, "source.mp4"))
+    env, thresh = cp.speech_env(sound(video))
     spoken = [(w["start"], w["end"]) for w in words]
     segs = cp.trim_edges(cp.plan(keeps, env, thresh=thresh, words=spoken, **PACES[edit["pace"]]), env, thresh=thresh, words=spoken)
     return nudged(segs, edit["nudges"]), words, sentences
@@ -480,7 +533,7 @@ def check(video):
     leave part of a cut one (from the word timings), and what a fresh transcript of the cut audio hears."""
     edit = load_edit(video)
     segs, words, _ = segments_of(video, edit)
-    src = path(video, "source.mp4")
+    src = sound(video)
     env, thresh = cp.speech_env(src)
     spoken = lambda ws: " ".join(w["word"].strip() for w in ws)
     lines, flags, kept, t = [], 0, [], 0.0
@@ -521,6 +574,7 @@ def check(video):
 def plan(video):
     """The cut render() would make, as data: edit/plan_vN.json for a device that renders from its own copy of the clips."""
     edit = load_edit(video)
+    prepare(video)
     segs, words, sentences = segments_of(video, edit)
     meta, total = [], 0.0
     for s, e in segs:
@@ -586,10 +640,14 @@ def look_of(video, edit, words, meta, total, size):
 
 def render(video):
     edit = load_edit(video)
+    clock = [time.time()]
+    prepare(video)
+    clock.append(time.time())
     segs, words, sentences = segments_of(video, edit)
     src = path(video, "source.mp4")
     base = path(video, "base.mp4")
     meta = cp.build(src, segs, base)
+    clock.append(time.time())
     total = probe_duration(base)
     sw, sh = probe_size(base)
     size = (1080, 1920) if edit["format"] == "vertical" else (sw - sw % 2, sh - sh % 2)
@@ -614,6 +672,8 @@ def render(video):
         if read(video, "graphics.json", []): print("the graphics in edit/graphics.json only draw with the html renderer", file=sys.stderr)
         draw(look, base, mask, out)
     if os.path.exists(base): os.remove(base)
+    clock.append(time.time())
+    print("waited for the picture {:.0f}s, cut {:.0f}s, drew {:.0f}s".format(*(b - a for a, b in zip(clock, clock[1:]))), file=sys.stderr)
     spoken = look["spoken"]
     write(video, "cut_transcript.json", {"words": [{"word": x["w"], "start": round(x["s"], 3), "end": round(x["e"], 3)} for x in spoken]})
     write(video, "storyboard.json", {"beats": [], "transcript": "cut_transcript.json"})
@@ -706,6 +766,7 @@ def person_mask(video, media, segs):
 
 def sheet(video, media=None, fps=None):
     latest = status(video)["latest"]
+    if not media and not latest: prepare(video)
     media = media or path(video, latest or "source.mp4")
     if not os.path.exists(media): raise SystemExit(f"no such file: {media}")
     os.makedirs(edit_dir(video), exist_ok=True)
@@ -768,7 +829,8 @@ def reference(video, name):
 def main(argv):
     if len(argv) < 2: print(__doc__); return 1
     cmd, video = argv[0], argv[1]
-    if cmd == "ingest": print(ingest(video, json.loads(argv[2]) if len(argv) > 2 and argv[2] else None))
+    if cmd in ("ingest", "listen"): print((ingest if cmd == "ingest" else listen)(video, json.loads(argv[2]) if len(argv) > 2 and argv[2] else None))
+    elif cmd == "prepare": prepare(video); print(json.dumps({"pictured": pictured(video)}))
     elif cmd == "status": print(json.dumps(status(video)))
     elif cmd == "show": print(show(video))
     elif cmd == "set":
