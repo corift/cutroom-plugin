@@ -502,7 +502,7 @@ def render(home, out):
     env = {**os.environ, "HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
     workers = os.environ.get("CUTROOM_RENDER_WORKERS")
     roomy = ["--no-low-memory-mode", "--workers", workers] if workers else []
-    p = subprocess.Popen(["npx", "--yes", pinned(), "render", "-o", silent, "--quiet", *roomy], cwd=home, env=env,
+    p = subprocess.Popen(["npx", "--yes", pinned(), "render", "-o", silent, "--quiet", "--quality", "draft", "--crf", "22", *roomy], cwd=home, env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
     said = []
     for line in p.stdout:

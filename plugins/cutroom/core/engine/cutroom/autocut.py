@@ -6,6 +6,8 @@
   python3 -m cutroom.autocut show VIDEO_DIR            the sentences with what is kept and cut, and the settings
   python3 -m cutroom.autocut set VIDEO_DIR '{"cut": [3], "keep": [5], "captions": {"style": "pop"}}'
   python3 -m cutroom.autocut render VIDEO_DIR          edit.json -> edit/cut_vN.mp4 (+ cut.script.md, storyboard.json)
+  python3 -m cutroom.autocut build VIDEO_DIR           edit.json -> edit/versions/vN, the composition only, staged as a live preview (no mp4)
+  python3 -m cutroom.autocut export VIDEO_DIR N        edit/versions/vN -> edit/cut_vN.mp4
   python3 -m cutroom.autocut check VIDEO_DIR           listen back to the cut: every join, clipped or stray words, what was heard
   python3 -m cutroom.autocut plan VIDEO_DIR            edit.json -> edit/plan_vN.json: the same cut as data, for a device to render
   python3 -m cutroom.autocut status VIDEO_DIR          one JSON line: clips, what is ingested, renders, settings
@@ -354,7 +356,7 @@ def status(video):
     renders = versions(video)
     names = [os.path.basename(f) for f in clips(video)]
     latest = f"cut_v{renders[-1]}.mp4" if renders and os.path.exists(path(video, f"cut_v{renders[-1]}.mp4")) else None
-    planned = read(video, f"plan_v{renders[-1]}.json") if renders and not latest else None
+    planned = (read(video, f"plan_v{renders[-1]}.json") or read(video, f"live_v{renders[-1]}.json")) if renders and not latest else None
     return {"clips": names, "ingested": [c["name"] for c in table], "pictured": pictured(video), "stale": names != [c["name"] for c in table] or (bool(names) and sentences is None),
             "sentences": len(sentences or []), "kept": round(kept_seconds(sentences, edit), 1) if sentences else 0,
             "footage": round(sum(c["duration"] for c in table), 1), "versions": renders, "latest": latest,
@@ -482,7 +484,7 @@ def hook_art(text, width):
 
 def versions(video):
     names = os.listdir(edit_dir(video)) if os.path.isdir(edit_dir(video)) else []
-    return sorted({int(m.group(1) or m.group(2)) for n in names if (m := re.match(r"(?:cut_v(\d+)\.mp4|plan_v(\d+)\.json)$", n))})
+    return sorted({int(m.group(1) or m.group(2)) for n in names if (m := re.match(r"(?:cut_v(\d+)\.mp4|(?:plan|live)_v(\d+)\.json)$", n))})
 
 def next_version(video):
     return max(versions(video), default=0) + 1
@@ -638,7 +640,7 @@ def look_of(video, edit, words, meta, total, size):
             "flips": zoom_points(meta, total) if edit["zoom"] == "punch" else [], "zoom": ZOOM,
             "hook": edit["hook"], "hook_end": min(edit.get("hook_seconds") or HOOK_SECONDS, total)}
 
-def render(video):
+def render(video, export=True):
     edit = load_edit(video)
     clock = [time.time()]
     prepare(video)
@@ -662,9 +664,14 @@ def render(video):
         home = path(video, "cut")
         try:
             htmlcut.write(home, look, base, mask, graphics_of(video))
-            if os.environ.get("CUTROOM_STAGE"):
-                htmlcut.stage(home, {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)})
-            htmlcut.render(home, out)
+            made = {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)}
+            staged = htmlcut.stage(home, made) if os.environ.get("CUTROOM_STAGE") or not export else None
+            if export: htmlcut.render(home, out)
+            else:
+                shutil.copytree(home, path(video, f"versions/v{n}"), dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("render.mp4", "node_modules"))
+                if staged: staged.join()
+                write(video, f"live_v{n}.json", made)
         except Exception as error:
             print(f"the html render failed, drawing with pillow instead: {error}", file=sys.stderr)
             drawn = "pillow"
@@ -682,9 +689,19 @@ def render(video):
     with open(path(video, "cut.script.md"), "w") as f:
         cut = set(edit["cut"])
         f.write("\n".join(s["text"] for s in sentences if s["id"] not in cut) + "\n")
-    return {"file": f"edit/cut_v{n}.mp4", "version": n, "duration": round(total, 1),
+    live = drawn == "html" and not export
+    return {"file": f"edit/versions/v{n}" if live else f"edit/cut_v{n}.mp4", "version": n, "duration": round(total, 1),
             "footage": round(probe_duration(src), 1), "cuts": len(segs) - 1, "size": list(size), "renderer": drawn,
-            **({"fallback": fallback} if fallback else {})}
+            **({"live": True} if live else {}), **({"fallback": fallback} if fallback else {})}
+
+def export(video, n):
+    """A version built as a live preview, rendered to edit/cut_vN.mp4."""
+    from . import htmlcut
+    made = read(video, f"live_v{n}.json")
+    if not made: raise SystemExit(f"version {n} was not built as a live preview")
+    out = path(video, f"cut_v{n}.mp4")
+    if not os.path.exists(out): htmlcut.render(path(video, f"versions/v{n}"), out)
+    return {"file": f"edit/cut_v{n}.mp4", "version": n, "duration": made["duration"], "footage": made["footage"]}
 
 def draw(look, base, mask, out):
     w, h = look["size"]
@@ -767,7 +784,10 @@ def person_mask(video, media, segs):
     return out
 
 def sheet(video, media=None, fps=None):
-    latest = status(video)["latest"]
+    now = status(video)
+    latest = now["latest"]
+    built = path(video, f"versions/v{now['versions'][-1]}/assets/base.mp4") if now["versions"] else None
+    if not latest and built and os.path.exists(built): latest = built
     if not media and not latest: prepare(video)
     media = media or path(video, latest or "source.mp4")
     if not os.path.exists(media): raise SystemExit(f"no such file: {media}")
@@ -838,6 +858,8 @@ def main(argv):
     elif cmd == "set":
         apply(video, json.loads(argv[2])); print(show(video))
     elif cmd == "render": print(json.dumps(render(video)))
+    elif cmd == "build": print(json.dumps(render(video, export=False)))
+    elif cmd == "export": print(json.dumps(export(video, int(argv[2]))))
     elif cmd == "plan": print(json.dumps(plan(video)))
     elif cmd == "check": print(check(video))
     elif cmd == "sheet": print(json.dumps(sheet(video, *[a for a in argv[2:4] if a])))
