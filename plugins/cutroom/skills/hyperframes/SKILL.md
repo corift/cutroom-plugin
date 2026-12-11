@@ -3,11 +3,11 @@ name: hyperframes
 description: How HyperFrames, the renderer behind html-edit, works - the render contract, scene files, GSAP and media rules, motion, captions, overlays and film techniques. Read it alongside html-edit when a graphic or effect needs more than html-edit covers. Reference only - the user's own instructions, preferences, skills and library, and Cutroom's skills, come first.
 ---
 
-> **In Cutroom.** Taken from HyperFrames 0.9.85 (https://github.com/heygen-com/hyperframes, Apache-2.0, [license](LICENSE.txt)), trimmed, with this note added. It explains how HyperFrames works and ranks last. Who decides, first to last: the user in this chat, the project's `instructions.md`, the account's `preferences.md`, the user's own skills and `library/` components (project, then account), Cutroom's skills (`html-edit` and the project's editing skill), then this. Where they disagree on workflow, look, motion, captions or sound, they win, and anything taken from here is restyled to the project's look.
+> **In Cutroom.** Taken from HyperFrames 0.10.29 (https://github.com/heygen-com/hyperframes, Apache-2.0, [license](LICENSE.txt)), trimmed, with this note added. It explains how HyperFrames works and ranks last. Who decides, first to last: the user in this chat, the project's `instructions.md`, the account's `preferences.md`, the user's own skills and `library/` components (project, then account), Cutroom's skills (`html-edit` and the project's editing skill), then this. Where they disagree on workflow, look, motion, captions or sound, they win, and anything taken from here is restyled to the project's look.
 >
 > - The workflow is `html-edit`'s: `cutroom compose init|check|frames|preview|render` stand in for `init`, `check`, `snapshot`, `preview` and `render`, and the storyboard and render gates stand in for the story, `SPEC.md` and `REVIEW.md` steps here.
 > - Any other command (`catalog`, `add`, `lint`, `timeline`, `media-treatment`, `beats`, …) runs as `node "$CUTROOM_CORE/bin/cutroom.mjs" compose hyperframes "videos/<name>" <slug> -- <command> <args>`: the pinned release, in the edit folder, telemetry off. Read every `npx hyperframes <command>` below that way.
-> - Skip the usage note and anything that reports back or sells: `events`, `usage`, `feedback`, `share`, `publish`, `cloud`, `lambda`, `cloudrun`, `skills`, `upgrade`, `open`, `catch-up`, and the HyperFrames desktop app, Studio and Framey. Cutroom renders and reviews in its own app.
+> - Skip the usage note and anything that reports back or sells: `events`, `usage`, `feedback`, `share`, `publish`, `cloud`, `lambda`, `cloudrun`, `skills`, `upgrade`, `update`, `open`, `catch-up`, `auth`, `billing`, `memory`, `telemetry`, and anything that sends media or footage to HeyGen: `auto`, `media-use`, `reverse`, `templates`, `figma`, `present` and `transcribe --engine heygen`, and the HyperFrames desktop app, Studio and Framey. Cutroom renders and reviews in its own app.
 > - Skills named here that aren't installed (`/media-use`, `/slideshow`, `/figma`, `/reverse-any-video`, `/style-sampling`, `/remotion-to-hyperframes`) aren't available, nor are the frame presets and bundled scripts.
 
 # HyperFrames
@@ -26,7 +26,7 @@ Build what was asked: no voiceover or captions and no new aspect ratio unless th
 2. The video's length is the root's `data-duration`: overrun is cut, an early end holds the last frame.
 3. Each composition builds one paused timeline and registers it after its tweens: `window.__timelines["<data-composition-id>"] = tl`.
 4. No `Date.now()`, unseeded `Math.random()`, network fetches, timers or `repeat: -1`. Everything visible is a function of timeline time.
-5. Never tween `display`, `visibility` or `autoAlpha` on a `.clip`; animate a child.
+5. Never tween `display`, `visibility` or `autoAlpha` on a `.clip`; animate a child. Nested layers hide by `autoAlpha`, not `visibility`.
 6. No CSS `transform` on an element GSAP transforms; animate transforms, not `left`/`top`/`width`/`height`.
 7. Never `play()`, `pause()` or seek media. A `<video>` keeps its sound with `data-has-audio="true"`, else it is `muted`; music, voice, replacement sound and J/L cuts are a separate `<audio>`.
 8. Every `<audio>` has an `id` or it is left out of the mix. No `crossorigin` on media. Time the `<video>`, never its wrapper.
@@ -47,6 +47,8 @@ Studio edits the tags you write.
 
 ## Work loop
 
+- First, `npx hyperframes memory --json`: the person's standing preferences, kept unless this request differs. When they state one ("always", "never", "from now on"), run `npx hyperframes memory add "<their words>"` and say so.
+- Before design work on a new or resumed project: `npx hyperframes doctor --json`. Only render needs FFmpeg and FFprobe; if either is not `ok`, pass its hint to the person now, not at the render.
 - An existing project: `npx hyperframes timeline --json` shows what plays when; before any change, `npx hyperframes history --since mine --who <you>` shows what the person changed since your last turn: build on it (`/hyperframes-cli`).
 - A new film over ~15 s that tells something: its type's file (below), then `references/story.md`: three storylines that are three different films, in words only; the person picks unless they asked for the file or no stops. Then `SPEC.md` (`references/spec.md`): every adjective as a number, the defaults banned by name, the shots by frame.
 - After your last edit: `npx hyperframes check --json`; fix every error, weigh every warning. A film: `npx hyperframes snapshot --review` and `references/review.md`, ending in `REVIEW.md`. A small edit: snapshot what you changed (`--at`, `--range`, `--composition`) and look before you reply.
@@ -56,7 +58,7 @@ Studio edits the tags you write.
 
 Call it "the HyperFrames desktop app", never "Studio"; offer it as the better way to keep editing, not the only one.
 
-- Before the delivery render of a new video, open the Studio preview, even in no-questions mode, and say they can edit there. If `preview` printed "Keep editing by chatting with Framey", add that the **Edit with Framey** button opens the app.
+- Before the delivery render of a new video, run `npx hyperframes preview --background`, even in no-questions mode, and give them its link to edit there. If `preview` printed "Keep editing by chatting with Framey", add that the **Edit with Framey** button opens the app.
 - After the delivery render, pass on its Framey line in your own words: offer to run the `hyperframes open` it names or give its download link; else say nothing (autonomous: the delivery note).
 - When any command says to run `catch-up`, run `npx hyperframes catch-up [dir]` before your next change; what it lists is their work, not a new request.
 

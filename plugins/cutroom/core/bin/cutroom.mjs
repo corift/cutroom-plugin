@@ -117,7 +117,7 @@ const TEXT_EXT = new Set([
   ".css",
   ".js"
 ]);
-const HYPERFRAMES = "hyperframes@0.9.85";
+const HYPERFRAMES = "hyperframes@0.10.29";
 const HYPERFRAMES_BLOCKED = [
   "events",
   "usage",
@@ -131,7 +131,17 @@ const HYPERFRAMES_BLOCKED = [
   "upgrade",
   "open",
   "catch-up",
-  "auth"
+  "auth",
+  "auto",
+  "media-use",
+  "reverse",
+  "templates",
+  "billing",
+  "update",
+  "memory",
+  "figma",
+  "present",
+  "telemetry"
 ];
 const COMPOSE = ["init", "check", "frames", "preview", "render", "hyperframes"];
 const LANES = ["Footage", "Graphics", "Overlays", "Captions", "Sound"];
@@ -1163,7 +1173,11 @@ async function compose({ action, dir, slug, flags, tail }) {
       );
     if (HYPERFRAMES_BLOCKED.includes(tail[0]))
       throw new Error(
-        `hyperframes ${tail[0]} is off in Cutroom: it reports back, publishes or updates outside the pin`
+        `hyperframes ${tail[0]} is off in Cutroom: it reports back, sends media to HeyGen, publishes or updates outside the pin`
+      );
+    if (tail[0] === "transcribe" && tail.some((arg) => /heygen|^--speakers/.test(arg)))
+      throw new Error(
+        "hyperframes transcribe runs on this machine only in Cutroom: use parakeet or whisper"
       );
     return run(tail);
   }

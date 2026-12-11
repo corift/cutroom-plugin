@@ -24,6 +24,7 @@ edit.json:
               "emphasis": ["key phrase"], "fixes": {"heard": "meant"}}
   format     vertical | source              pace      tight | natural
   zoom       punch | none                   hook      text shown over the first seconds ("" for none)
+  effects    [{"effect": title|flash|leak|circle|arrow, "on": "phrase as said", "text": "title words"}] library effects, each landing where its phrase is said
   hook_seconds  how long the hook shows (default 3.2)
   template   a named look from TEMPLATES; setting it replaces captions.style, pace, zoom and format
 """
@@ -32,14 +33,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
-from . import captions as cap, cutplan as cp, parallel
+from . import captions as cap, cutplan as cp, effects as fx, parallel
 from .core import FPS, Reader, cover, display, font, mezzanine, probe_duration, probe_size, stamp, text_img, wrap, HELV
 
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
 EDITORIAL = ("spread", "feature", "masthead")
 STYLES = ("plain", "kallaway", "pop", "box", "subtitle", "rpn", "none", *EDITORIAL)
 POSITIONS = {"top": 0.2, "middle": 0.5, "bottom": 0.74}
-DEFAULTS = {"template": "clean", "cut": [], "auto": [], "trims": [], "nudges": [], "format": "vertical", "pace": "tight", "zoom": "none", "hook": "",
+DEFAULTS = {"template": "clean", "cut": [], "auto": [], "trims": [], "nudges": [], "format": "vertical", "pace": "tight", "zoom": "none", "effects": [], "style": None, "hook": "",
             "captions": {"style": "plain", "position": None, "emphasis": [], "fixes": {}}}
 TEMPLATES = {
     "clean": {"captions": "plain", "pace": "tight", "zoom": "none", "format": "vertical", "hook": False},
@@ -52,11 +53,30 @@ TEMPLATES = {
     "feature": {"captions": "feature", "pace": "tight", "zoom": "punch", "format": "vertical", "hook": False},
     "masthead": {"captions": "masthead", "pace": "tight", "zoom": "none", "format": "vertical", "hook": False},
 }
+with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "styles.json")) as _f:
+    STYLE_GUIDES = json.load(_f)
+
+def style_named(name):
+    """The style a user means by a name: its id, or a channel, creator or kind of video it is like."""
+    want = re.sub(r"[^a-z0-9 ]", "", str(name or "").lower().replace(" style", "")).strip()
+    for sid, g in STYLE_GUIDES.items():
+        if want == sid or want in g["like"]: return sid
+    for sid, g in STYLE_GUIDES.items():
+        if any(k in want for k in g["like"]): return sid
+    return None
+
 PACES = {"tight": dict(max_pause=0.25, handle=0.08), "natural": dict(max_pause=0.6, handle=0.16)}
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZOOM = 1.14
 ZOOM_HOLD = 2.2
 HOOK_SECONDS = 3.2
+BEATS_A_MINUTE = (12, 15, 20)
+QUICK_WORDS = 2.5
+LONG_SENTENCE = 8.0
+SWING = 1.75
+OPENS_BY = 1.5
+FOCUS = {"cx": 0.5, "cy": 0.38, "bottom": None}
+FACE_SAMPLES = 9
 
 # ------------------------------------------------------------------ files
 def edit_dir(video): return os.path.join(video, "edit")
@@ -345,6 +365,10 @@ def show(video):
     lines += ["", f"settings: template={edit['template']}, captions={c['style']}" + (f" at {c['position']}" if c["position"] else "")
               + f", format={edit['format']}, pace={edit['pace']}, zoom={edit['zoom']}, hook={json.dumps(edit['hook'])}",
               f"emphasis={json.dumps(c['emphasis'])} fixes={json.dumps(c['fixes'])}",
+              f"effects={json.dumps(edit['effects'])}", f"effects library: {fx.library()}",
+              "styles: " + "; ".join(f"{k} ({', '.join(g['like'][:3])})" for k, g in STYLE_GUIDES.items()),
+              *([f"style {edit['style']}: about {STYLE_GUIDES[edit['style']]['effects_a_minute']} effects a minute from "
+                 f"{', '.join(STYLE_GUIDES[edit['style']]['effects'])}. {STYLE_GUIDES[edit['style']]['guide']}"] if edit.get("style") in STYLE_GUIDES else []),
               f"{len(edit['trims'])} stumble(s) trimmed inside sentences."]
     if TEMPLATES.get(edit["template"], {}).get("hook") and not edit["hook"]:
         lines.append("This template opens with a hook title: write one (7 words or fewer).")
@@ -375,6 +399,17 @@ def apply(video, patch):
         edit.update(template=patch["template"], pace=look["pace"], zoom=look["zoom"], format=look["format"])
         edit["captions"]["style"] = look["captions"]
         if not look["hook"]: edit["hook"] = ""
+    if "style" in patch:
+        sid = style_named(patch["style"]) if patch["style"] else None
+        if patch["style"] and not sid:
+            raise SystemExit("no style like that: styles are " + "; ".join(f"{k} ({', '.join(g['like'][:3])})" for k, g in STYLE_GUIDES.items())
+                             + ". Pick the closest one, or set template, pace and zoom yourself")
+        edit["style"] = sid
+        if sid:
+            g, look = STYLE_GUIDES[sid], TEMPLATES[STYLE_GUIDES[sid]["template"]]
+            edit.update(template=g["template"], pace=g["pace"], zoom=g["zoom"], format=look["format"])
+            edit["captions"]["style"] = look["captions"]
+            if not look["hook"]: edit["hook"] = ""
     unknown = [i for i in [*patch.get("cut", []), *patch.get("keep", [])] if i not in ids]
     if unknown: raise SystemExit(f"no sentence {unknown}: ids run 1 to {len(sentences)}")
     cut |= set(patch.get("cut", [])); cut -= set(patch.get("keep", []))
@@ -384,6 +419,7 @@ def apply(video, patch):
         if k in patch:
             if patch[k] not in allowed: raise SystemExit(f"{k} is one of {', '.join(allowed)}")
             edit[k] = patch[k]
+    if "effects" in patch: edit["effects"] = fx.chosen(patch["effects"])
     if "hook" in patch: edit["hook"] = str(patch["hook"] or "").strip()
     if "hook_seconds" in patch: edit["hook_seconds"] = max(0.5, float(patch["hook_seconds"])) if patch["hook_seconds"] else None
     c = patch.get("captions") or {}
@@ -440,14 +476,110 @@ def out_words(words, meta, fixes):
         w["e"] = max(min(w["e"], nxt), w["s"] + 0.06)
     return mapped
 
-def zoom_points(meta, total):
-    """Output times where the punch-in flips: at real cuts, no more often than every ZOOM_HOLD seconds."""
-    points, last = [], 0.0
-    for prev, m in zip(meta, meta[1:]):
-        t = m["out_start"]
-        if m["src_start"] - prev["src_end"] > 0.3 and t - last >= ZOOM_HOLD and total - t > 1.0:
-            points.append(t); last = t
+def _sentence_starts(spoken):
+    return [w["s"] for i, w in enumerate(spoken)
+            if i == 0 or re.search(r"[.?!]$", spoken[i - 1]["w"]) or w["s"] - spoken[i - 1]["e"] >= 0.3]
+
+def beat_rate(spoken, cuts, total):
+    """Beats a minute: about fifteen, more for quick talk and a choppy cut, fewer over long sentences."""
+    least, usual, most = BEATS_A_MINUTE
+    if total <= 0: return usual
+    quick = max(-1.0, min(1.0, (len(spoken) / total - QUICK_WORDS) / QUICK_WORDS))
+    choppy = min(1.0, len(cuts) * 60 / total / 4)
+    starts = _sentence_starts(spoken) + [total]
+    long = sum(b - a for a, b in zip(starts, starts[1:]) if b - a > LONG_SENTENCE) / total
+    return max(least, min(most, usual + SWING * quick + SWING * choppy - 2 * SWING * long))
+
+def zoom_points(meta, total, spoken=(), keys=()):
+    """Output times where the punch-in flips: about one beat every four seconds, the first by OPENS_BY,
+    landing on a real cut or a key word first, else on the start of a sentence, never mid-word."""
+    spoken = list(spoken)
+    cuts = real_cuts(meta)
+    weighted = {round(t, 3): 2 for t in cuts}
+    for t in _sentence_starts(spoken): weighted.setdefault(round(t, 3), 1)
+    for w in spoken:
+        if _norm(w["w"]) in keys: weighted[round(w["s"], 3)] = 2
+    usable = lambda t: 0.6 <= t and total - t > 1.0
+    candidates = sorted((t, k) for t, k in weighted.items() if usable(t))
+    starts = [w["s"] for w in spoken if usable(w["s"])] or [t for t, _ in candidates]
+    every = 60 / beat_rate(spoken, cuts, total)
+
+    def best(lo, hi, aim):
+        inside = [(t, k) for t, k in candidates if lo <= t <= hi]
+        if inside: return max(inside, key=lambda c: (c[1], -abs(c[0] - aim)))[0]
+        near = [t for t in starts if lo <= t <= hi]
+        return min(near, key=lambda t: abs(t - aim)) if near else None
+
+    points, last = [], None
+    while True:
+        lo, hi, aim = (0.6, OPENS_BY + 1.0, OPENS_BY - 0.3) if last is None else (last + ZOOM_HOLD, last + every * 1.5, last + every)
+        t = best(lo, hi, aim)
+        if t is None:
+            t = next((c for c, _ in candidates if c > hi), None)
+            if t is None: break
+        points.append(round(t, 3)); last = t
     return points
+
+def real_cuts(meta):
+    return [m["out_start"] for prev, m in zip(meta, meta[1:]) if m["src_start"] - prev["src_end"] > 0.3]
+
+def effects_of(edit, spoken, total):
+    hook_end = min(edit.get("hook_seconds") or HOOK_SECONDS, total) if edit["hook"] else 0.0
+    return fx.place(fx.chosen(edit["effects"]), spoken, total, hook_end, _norm)
+
+def keys_of(edit):
+    return {_norm(k) for phrase in edit["captions"]["emphasis"] for k in phrase.split()} - {""}
+
+def _facer():
+    if sys.platform != "darwin" or not shutil.which("swiftc"): return None
+    swift = os.path.join(ENGINE, "facebox.swift")
+    tool = os.path.join(os.path.expanduser("~/Library/Caches/cutroom"), "facebox")
+    if not os.path.exists(tool) or os.path.getmtime(tool) < os.path.getmtime(swift):
+        os.makedirs(os.path.dirname(tool), exist_ok=True)
+        subprocess.run(["swiftc", "-O", swift, "-o", tool], check=True, capture_output=True)
+    return tool
+
+def focus_of(video, size):
+    """Where the face sits in the output frame, as shares of it, so punch-ins zoom on the face and captions stay off it."""
+    media = path(video, "source.mp4")
+    try: stamp_ = f"{os.path.getsize(media)}-{int(os.path.getmtime(media))}-{size[0]}x{size[1]}"
+    except OSError: return dict(FOCUS)
+    known = read(video, "face.json")
+    if known and known.get("stamp") == stamp_: return known["focus"]
+    focus = dict(FOCUS)
+    try:
+        tool = _facer()
+        if tool:
+            seconds = probe_duration(media)
+            folder = path(video, "faces")
+            os.makedirs(folder, exist_ok=True)
+            frames = []
+            for k in range(FACE_SAMPLES):
+                out = os.path.join(folder, f"{k}.png")
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{(k + 0.5) / FACE_SAMPLES * seconds:.2f}", "-i", media,
+                                "-frames:v", "1", "-vf", "scale=480:-2", out], check=True)
+                frames.append(out)
+            boxes = [b for b in json.loads(subprocess.run([tool, *frames], capture_output=True, text=True, check=True).stdout) if b]
+            shutil.rmtree(folder, ignore_errors=True)
+            if len(boxes) * 2 >= FACE_SAMPLES:
+                mid = lambda i: sorted(b[i] for b in boxes)[len(boxes) // 2]
+                sw, sh = probe_size(media)
+                w, h = size
+                s = max(w / sw, h / sh)
+                x = (mid(0) * sw * s - (sw * s - w) / 2) / w
+                y = (mid(1) * sh * s - (sh * s - h) / 2) / h
+                half = mid(3) * sh * s / h / 2
+                focus = {"cx": round(min(max(x, 0.2), 0.8), 3), "cy": round(min(max(y, 0.15), 0.6), 3), "bottom": round(y + half, 3)}
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
+        print(f"no face found, punch-ins zoom on the upper middle: {error}", file=sys.stderr)
+    write(video, "face.json", {"stamp": stamp_, "focus": focus})
+    return focus
+
+def caption_y(default, focus, zoomed):
+    """The caption line kept under the chin, at the face's punched-in size too."""
+    if focus.get("bottom") is None: return default
+    bottom = focus["cy"] + (focus["bottom"] - focus["cy"]) * (ZOOM if zoomed else 1)
+    return min(max(default, bottom + 0.08), 0.8)
 
 def caption_art(span, t, style):
     if style in EDITORIAL: style = "plain"
@@ -588,6 +720,8 @@ def plan(video):
     spoken = out_words(words, meta, c["fixes"])
     spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), "plain" if style in EDITORIAL else style)
     default_y = (0.78 if style == "subtitle" else 0.6) if h > w else 0.86
+    focus = focus_of(video, (w, h)) if edit["zoom"] == "punch" or h > w else dict(FOCUS)
+    if h > w: default_y = caption_y(default_y, focus, edit["zoom"] == "punch")
     n = next_version(video)
     made = {"version": n, "size": [w, h], "frame": [sw, sh], "fps": FPS, "duration": round(total, 3),
             "footage": round(probe_duration(path(video, "source.mp4")), 1), "cuts": len(segs) - 1,
@@ -597,7 +731,8 @@ def plan(video):
                          "spans": [{"s": round(x["s"], 3), "e": round(x["e"], 3), "text": x["text"], "em": x["em"],
                                     "words": [{"w": k["w"], "s": round(k["s"], 3), "e": round(k["e"], 3)} for k in x["words"]]} for x in spans]},
             "hook": {"text": edit["hook"], "end": round(min(edit.get("hook_seconds") or HOOK_SECONDS, total), 3), "y": 0.13},
-            "zoom": {"scale": ZOOM, "cy": 0.38, "flips": [round(t, 3) for t in zoom_points(meta, total)] if edit["zoom"] == "punch" else []}}
+            "zoom": {"scale": ZOOM, "cx": focus["cx"], "cy": focus["cy"],
+                     "flips": [round(t, 3) for t in zoom_points(meta, total, spoken, keys_of(edit))] if edit["zoom"] == "punch" else []}}
     write(video, f"plan_v{n}.json", made)
     write(video, "cut_transcript.json", {"words": [{"word": x["w"], "start": round(x["s"], 3), "end": round(x["e"], 3)} for x in spoken]})
     with open(path(video, "cut.script.md"), "w") as f:
@@ -606,12 +741,13 @@ def plan(video):
     return {"file": f"edit/plan_v{n}.json", "version": n, "duration": round(total, 1), "footage": made["footage"],
             "cuts": len(segs) - 1, "size": [w, h], "device": True}
 
-def graphics_of(video):
+def graphics_of(video, effects=(), size=(1080, 1920), focus=None):
     listed = read(video, "graphics.json", [])
     folder = path(video, "graphics")
     for g in listed:
         if not os.path.exists(os.path.join(folder, f"{g['id']}.html")):
             raise RuntimeError(f"graphics.json lists {g['id']} but edit/graphics/{g['id']}.html is missing")
+    listed = [*fx.write(path(video, "effects"), effects, size, focus), *listed]
     return {"dir": folder, "list": listed} if listed else None
 
 def renderer():
@@ -629,6 +765,8 @@ def look_of(video, edit, words, meta, total, size):
     spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), "plain" if style in EDITORIAL else style)
     scale = min(w, h) / 1080
     default_y = (0.78 if style == "subtitle" else 0.6) if h > w else 0.86
+    focus = focus_of(video, size) if edit["zoom"] == "punch" or h > w else dict(FOCUS)
+    if h > w: default_y = caption_y(default_y, focus, edit["zoom"] == "punch")
     y = (POSITIONS[c["position"]] if c["position"] else default_y) * h
     magazine = style in EDITORIAL and (w, h) == (1080, 1920)
     keys = set()
@@ -637,8 +775,9 @@ def look_of(video, edit, words, meta, total, size):
         keys = {V.key_of(V.clean(k)) for p in c["emphasis"] for k in p.split()}
     return {"size": (w, h), "total": total, "style": style, "spoken": spoken, "words": spoken, "spans": spans, "scale": scale,
             "y": y / scale, "stage": (w / scale, h / scale), "cy": y if c["position"] else None, "magazine": magazine, "keys": keys,
-            "flips": zoom_points(meta, total) if edit["zoom"] == "punch" else [], "zoom": ZOOM,
-            "hook": edit["hook"], "hook_end": min(edit.get("hook_seconds") or HOOK_SECONDS, total)}
+            "flips": zoom_points(meta, total, spoken, keys_of(edit)) if edit["zoom"] == "punch" else [], "zoom": ZOOM, "focus": focus,
+            "hook": edit["hook"], "hook_end": min(edit.get("hook_seconds") or HOOK_SECONDS, total),
+            "effects": effects_of(edit, spoken, total)}
 
 def render(video, export=True):
     edit = load_edit(video)
@@ -663,7 +802,7 @@ def render(video, export=True):
         from . import htmlcut
         home = path(video, "cut")
         try:
-            htmlcut.write(home, look, base, mask, graphics_of(video))
+            htmlcut.write(home, look, base, mask, graphics_of(video, look["effects"][0], size, look["focus"]))
             made = {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)}
             staged = htmlcut.stage(home, made) if os.environ.get("CUTROOM_STAGE") or not export else None
             if export: htmlcut.render(home, out)
@@ -692,7 +831,8 @@ def render(video, export=True):
     live = drawn == "html" and not export
     return {"file": f"edit/versions/v{n}" if live else f"edit/cut_v{n}.mp4", "version": n, "duration": round(total, 1),
             "footage": round(probe_duration(src), 1), "cuts": len(segs) - 1, "size": list(size), "renderer": drawn,
-            **({"live": True} if live else {}), **({"fallback": fallback} if fallback else {})}
+            **({"live": True} if live else {}), **({"fallback": fallback} if fallback else {}),
+            **({"effects_skipped": look["effects"][1]} if look["effects"][1] else {})}
 
 def export(video, n):
     """A version built as a live preview, rendered to edit/cut_vN.mp4."""
@@ -723,7 +863,7 @@ def draw(look, base, mask, out):
         t = i / FPS
         img = srcs[0].next()
         zoomed = sum(1 for p in flips if p <= t) % 2
-        if zoomed: img = cover(img, w, h, z=ZOOM, cy=0.38)
+        if zoomed: img = cover(img, w, h, z=ZOOM, cx=look["focus"]["cx"], cy=look["focus"]["cy"])
         if magazine: return magazine_frame(t, img, srcs[1].next() if mask else None, zoomed)
         span = next((s for s in spans if s["s"] <= t < s["e"]), None)
         if not span and not (hook and t < hook_end): return img
@@ -740,7 +880,7 @@ def draw(look, base, mask, out):
     def magazine_frame(t, img, matte, zoomed):
         canvas = img.convert("RGBA")
         if matte is not None:
-            if zoomed: matte = cover(matte, w, h, z=ZOOM, cy=0.38)
+            if zoomed: matte = cover(matte, w, h, z=ZOOM, cx=look["focus"]["cx"], cy=look["focus"]["cy"])
             V.masthead_back(canvas, t, spoken, keys, V.person(canvas, matte))
         V.CAPTIONS[style](canvas, t, spoken, keys, **lines)
         if hook and t < hook_end:

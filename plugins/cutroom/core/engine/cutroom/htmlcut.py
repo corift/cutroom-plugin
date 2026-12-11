@@ -326,7 +326,7 @@ def head_tops(matte, look):
     mw, mh = core.probe_size(matte)
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", matte, "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
     tops, flips, i = [], look["flips"], 0
-    y0 = (h - h / look["zoom"]) * 0.38
+    y0 = (h - h / look["zoom"]) * look["focus"]["cy"]
     while True:
         buf = p.stdout.read(mw * mh)
         if len(buf) < mw * mh: break
@@ -361,10 +361,11 @@ def add_graphics(home, source, graphics, total):
     if not graphics: return []
     hosts = graphic_hosts(graphics, total)
     for g in hosts:
-        shutil.copyfile(os.path.join(source, f"{g['id']}.html"), os.path.join(home, "compositions", f"{g['id']}.html"))
-    assets = os.path.join(source, "assets")
-    if os.path.isdir(assets): shutil.copytree(assets, os.path.join(home, "assets"), dirs_exist_ok=True)
-    return hosts
+        shutil.copyfile(os.path.join(g.get("dir", source), f"{g['id']}.html"), os.path.join(home, "compositions", f"{g['id']}.html"))
+    for folder in {source, *(g["dir"] for g in hosts if "dir" in g)}:
+        assets = os.path.join(folder, "assets")
+        if os.path.isdir(assets): shutil.copytree(assets, os.path.join(home, "assets"), dirs_exist_ok=True)
+    return [{k: v for k, v in g.items() if k != "dir"} for g in hosts]
 
 
 def page(look, layers, fonts, graphics=()):
@@ -390,7 +391,7 @@ def page(look, layers, fonts, graphics=()):
         parts.append(f'<div id="{g["id"]}" class="scene" style="z-index:{g["track"]}" data-composition-id="{g["id"]}" '
                      f'data-composition-src="compositions/{g["id"]}.html" data-start="{num(g["start"])}" data-duration="{num(g["duration"])}" '
                      f'data-track-index="{g["track"]}" data-track-kind="graphics" data-width="{w}" data-height="{h}"></div>')
-        hidden.append([num(g["start"]), num(g["start"] + g["duration"])])
+        if not g.get("over"): hidden.append([num(g["start"]), num(g["start"] + g["duration"])])
     flips = []
     for k, t in enumerate(look["flips"]):
         flips.append([num(t), z if k % 2 == 0 else 1])
@@ -407,7 +408,7 @@ def page(look, layers, fonts, graphics=()):
       * {{ margin: 0; padding: 0; box-sizing: border-box; }}
       html, body {{ width: {w}px; height: {h}px; overflow: hidden; background: #000; }}
       #root {{ position: relative; width: {w}px; height: {h}px; overflow: hidden; }}
-      .zoom {{ position: absolute; inset: 0; overflow: hidden; transform-origin: 50% 38%; }}
+      .zoom {{ position: absolute; inset: 0; overflow: hidden; transform-origin: {look["focus"]["cx"] * 100:g}% {look["focus"]["cy"] * 100:g}%; }}
       .zoom video {{ position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }}
       .scene {{ position: absolute; inset: 0; }}
     </style>
