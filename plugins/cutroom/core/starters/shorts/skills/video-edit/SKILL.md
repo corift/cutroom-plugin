@@ -69,7 +69,7 @@ Read `references/style-guide.md` (the default spec and the general craft default
   - SF Pro for UI and numbers
   - SF Mono for code
   - Paths are in `core.py`.
-- Transcription goes through `cutplan.transcribe` (word-level timestamps): ElevenLabs Scribe when `ELEVENLABS_API_KEY` is set (better on names, tighter word times; `SCRIBE_MODEL` overrides the model), else Groq `whisper-large-v3` with `GROQ_API_KEY`. The output records which one ran under `provider`. The cut is transcribed a second time for QA; that transcript also drives the captions.
+- Transcription goes through `cutplan.transcribe` (word-level timestamps): Groq `whisper-large-v3`, prompted to stay verbatim, with ElevenLabs Scribe as the backup when Groq is down and `ELEVENLABS_API_KEY` is set. The output records which one ran under `provider`. The cut is transcribed a second time for QA; that transcript also drives the captions.
   - The key is passed to curl through a temp config file. Never print it.
 - Work folder: each video lives in `videos/YYYY-MM-DD-<slug>/` inside the project (raw recording + `script.md` + research at the top, all editing work in `edit/`). Cut scripts read the raw file as `../<raw>.MOV`.
   - Put downloaded third-party media in the video's `external_assets/` with the `external_` prefix.
@@ -91,7 +91,7 @@ If the project has its own hook/script skills or instructions, use them. After f
 
 ## Workflow (do these in order; each has a gate)
 
-1. **Transcribe the raw source** with `cutplan.transcribe(src, "transcript.json")`. **Use ElevenLabs Scribe** (`ELEVENLABS_API_KEY`; it's picked automatically). It's verbatim: retakes, false starts and repeated words show up. Groq Whisper silently tidies them away, so cuts built on it keep repeats and QA still passes.
+1. **Transcribe the raw source** with `cutplan.transcribe(src, "transcript.json")`. It's prompted to stay verbatim, so retakes, false starts and repeated words show up.
    - Read the whole transcript.
    - Mark retakes, false starts, repeated lines and in-sentence self-repeats ("for you, for your business").
 2. **Write the cut plan** (`vN_cut.py`, from `$CUTROOM_CORE/templates/shorts/cut_template.py`) as sentence-level `KEEPS` in source seconds, plus `TIGHT` windows. See `references/cut-rules.md`.
@@ -102,7 +102,7 @@ If the project has its own hook/script skills or instructions, use them. After f
      - Every content cut must fall between sentences, never inside a phrase.
 3. **Build the base, then QA:** `cp.build()` → `base_vN.mp4` + `segments.json`.
    - Run `--qa` to re-transcribe the cut.
-   - **Gate:** no doubled words (e.g. "so so"), nothing missing, no `pause` flags (a gap over ~0.35s), and the QA ran on ElevenLabs (it flags when it fell back to Groq). Fix a double by moving the keep boundary with a tiny snap window (0.02). The QA only catches doubled single words: read it for doubled *phrases* too.
+   - **Gate:** no doubled words (e.g. "so so"), nothing missing, no `pause` flags (a gap over ~0.35s). Fix a double by moving the keep boundary with a tiny snap window (0.02). The QA only catches doubled single words: read it for doubled *phrases* too.
    - Use the QA transcript as the caption source; its timings match the cut.
 4. **Source real assets (required: the script drives the B-roll).** Follow `references/asset-sourcing.md`:
    - Go through the QA transcript and build a shot list: every showable noun, number, claim or example gets a real asset.

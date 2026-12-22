@@ -17,6 +17,7 @@
  *   cutroom wait "<video folder>" [--kind render|storyboard]
  *   cutroom watch ["<video folder>"]      # one JSON line per review event, for Monitor
  *   cutroom script edit/hook.script.md [--project shorts] [--title "Code isn't the moat"]   # to the phone
+ *   cutroom script-feedback [--project shorts] [--title "Idea"]
  *   cutroom scripts [--project shorts]   # what's on the phone's Scripts tab
  *   cutroom link <project> [<folder>] [--videos "short form"]   # this folder (default: here) is the project
  *   cutroom link                          # show where each project lives
@@ -87,6 +88,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import { cutroomFolders, workspaceOf } from "./folders.mjs";
+import { readReviews, snapshot, summary } from "./script-reviews.mjs";
 
 const ROOT = process.env.CUTROOM_HOME ?? join(homedir(), "Cutroom");
 const CREDENTIALS = readCredentials(join(ROOT, ".cutroom/credentials.json"));
@@ -227,6 +229,7 @@ try {
   else if (cmd === "wait") await waitFor(videoDir(positional[0]), flags.kind);
   else if (cmd === "watch") await watch(positional[0] && videoDir(positional[0]));
   else if (cmd === "script") await sendScript(positional[0], flags);
+  else if (cmd === "script-feedback") await scriptFeedback(flags);
   else if (cmd === "scripts") await listScripts(flags.project);
   else if (cmd === "link") link(positional[0], positional[1], flags.videos);
   else if (cmd === "unlink") unlink(positional[0]);
@@ -735,11 +738,36 @@ async function sendScript(fileArg, { project, title: titleFlag }) {
     (s) => s.title === title
   );
   if (existing) {
+    if (existing.text !== text)
+      await convex("mutation", "files:commit", { files: [await snapshot(existing)] });
     await convex("mutation", "scripts:update", { id: existing.id, text });
     return console.log(`updated script "${title}" on the phone (${existing.id})`);
   }
   const id = await convex("mutation", "scripts:create", { title, text, project: slug });
   console.log(`added script "${title}" to the phone (${id})`);
+}
+
+async function scriptFeedback({ project, title }) {
+  const scripts = await convex("query", "scripts:list", {
+    project: typeof project === "string" ? project : undefined
+  });
+  const index = await convex("query", "files:textIndex", { prefix: "script-reviews" });
+  const reviewed = new Set(
+    index.filter((f) => /\/(vote|note)-/.test(f.path)).map((f) => f.path.split("/")[1])
+  );
+  const results = [];
+  for (const s of scripts.filter((s) => reviewed.has(s.id) && (!title || s.title === title))) {
+    const review = await readReviews(convex, s.id);
+    const text = await summary(s, review);
+    if (text) results.push({ text, at: Math.max(...review.feedback.map((f) => f.at)) });
+  }
+  console.log(
+    results
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 10)
+      .map((r) => r.text)
+      .join("\n\n") || "No script feedback yet."
+  );
 }
 
 async function listScripts(project) {

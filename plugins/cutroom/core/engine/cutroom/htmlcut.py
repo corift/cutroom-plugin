@@ -94,6 +94,13 @@ class Fonts:
     def display(self, size, weight):
         return self.face(core.DISPLAY, size, [36, 100, weight, 0])
 
+    def named(self, name, path):
+        file = os.path.basename(path)
+        os.makedirs(os.path.join(self.home, "assets", "fonts"), exist_ok=True)
+        clean = name.lower() + os.path.splitext(file)[1].lower()
+        shutil.copyfile(path, os.path.join(self.home, "assets", "fonts", clean))
+        self.rules.append(f'@font-face{{font-family:"{name}";src:url("assets/fonts/{clean}");font-weight:1 1000;font-style:normal;}}')
+
     def css(self):
         return "\n".join(self.rules)
 
@@ -142,26 +149,43 @@ class Layer:
 """
 
 
+def fitted(look, wide):
+    k = look["stage"][0] * cap.FIT / wide
+    return f"translate(-50%,-50%) scale({k:.3f})" if k < 1 else "translate(-50%,-50%)"
+
+
 def phrase_looks(layer, fonts, look):
     style, cx, y = look["style"], look["stage"][0] / 2, look["y"]
-    plain = fonts.face(core.HELV, 68, index=1 if core.HELV.endswith("HelveticaNeue.ttc") else 0)[0]
-    serif = fonts.face(cap.SERIF_IT, 74, [28, 520, 0])[0]
-    mono = fonts.face(core.MONO, 44)[0]
-    sub = fonts.display(54, 600)[0]
+    plain, plain_f = fonts.face(core.HELV, 68, index=1 if core.HELV.endswith("HelveticaNeue.ttc") else 0)
+    serif, serif_f = fonts.face(cap.SERIF_IT, 74, [28, 520, 0])
+    mono, mono_f = fonts.face(core.MONO, 44)
+    sub, sub_f = fonts.display(54, 600)
+    bold = look.get("bold")
+    if bold: loud, loud_f = fonts.display(84, 800)
     for i, span in enumerate(look["spans"]):
         text = span["text"].replace("’", "'")
         if style == "subtitle":
+            f, tracking, pad = sub_f, -0.01, 0
             css = sub + "letter-spacing:-0.01em;" + shadow(230)
         elif style == "rpn":
             text = text.upper()
+            f, tracking, pad = mono_f, 0.04, 44
             css = mono + "letter-spacing:0.04em;padding:14px 22px 10px;border-radius:14px;background:" + rgb(core.PILL, 225 / 255) + ";"
+        elif bold:
+            text = text.rstrip(",")
+            f, tracking, pad = loud_f, -0.03, 48
+            css = loud + "letter-spacing:-0.03em;border-radius:16px;"
+            if span["em"]: css += f"padding:4px 20px 8px;color:#141715;background:{rgb(brand.color('marker', (255, 243, 106)))};"
+            elif bold == "pill": css += "padding:4px 20px 8px;background:rgba(16,27,15,0.93);"
+            else: css += "text-shadow:0 3px 6px #0009,0 6px 22px #0008;"
         else:
             text = text.rstrip(",")
             em = style == "kallaway" and span["em"]
+            f, tracking, pad = serif_f if em else plain_f, 0 if em else -0.045, 0
             tint = brand.color("emphasis", None) if em else None
             css = (serif if em else plain + "letter-spacing:-0.045em;") + (f"color:{rgb(tint)};" if tint else "") + shadow(200)
         el = layer.id("span", i)
-        layer.nodes.append(f'<div id="{el}" style="left:{cx:g}px;top:{y:g}px;transform:translate(-50%,-50%);{css}">{html.escape(text)}</div>')
+        layer.nodes.append(f'<div id="{el}" style="left:{cx:g}px;top:{y:g}px;transform:{fitted(look, width(f, text, tracking) + pad)};{css}">{html.escape(text)}</div>')
         layer.show(el, span["s"], span["e"])
 
 
@@ -190,7 +214,9 @@ def word_looks(layer, fonts, look):
             end = words[k + 1]["s"] if k + 1 < len(words) else span["e"]
             layer.set(wid, start, {"attr": {"data-on": "1"}})
             if k + 1 < len(words): layer.set(wid, end, {"attr": {"data-on": "0"}})
-        layer.nodes.append(f'<div id="{el}" class="{n}-line" style="left:{cx:g}px;top:{y:g}px;">{"".join(parts)}</div>')
+        shown = [w["w"].replace("’", "'").rstrip(",.") for w in words]
+        wide = sum(width(f, t.upper() if pop else t) for t in shown) + gap * (len(shown) - 1) + (14 if pop else 36)
+        layer.nodes.append(f'<div id="{el}" class="{n}-line" style="left:{cx:g}px;top:{y:g}px;transform:{fitted(look, wide)};">{"".join(parts)}</div>')
         layer.show(el, span["s"], span["e"])
 
 
@@ -358,7 +384,6 @@ def graphic_hosts(graphics, total):
 
 
 def add_graphics(home, source, graphics, total):
-    if not graphics: return []
     hosts = graphic_hosts(graphics, total)
     for g in hosts:
         shutil.copyfile(os.path.join(g.get("dir", source), f"{g['id']}.html"), os.path.join(home, "compositions", f"{g['id']}.html"))
@@ -386,6 +411,16 @@ def page(look, layers, fonts, graphics=()):
         parts.append(f'<div id="{name}" class="scene" style="z-index:{track}" data-composition-id="{name}" '
                      f'data-composition-src="compositions/{name}.html" data-start="0" data-duration="{num(end)}" '
                      f'data-track-index="{track}" data-track-kind="{kind}" data-width="{w}" data-height="{h}"></div>')
+    animation = ""
+    if look.get("scene"):
+        from . import scenes
+        for name, path in scenes.FAMILIES.items(): fonts.named(name, path)
+        panels, animation = scenes.built(text=look["scene"], look=look, matte="#person-zoom" in zooms, video=footage)
+        parts.extend(panels)
+    elif look.get("reel"):
+        from . import reels
+        panels, animation = reels.draw(dict(look=look, fonts=fonts, matte="#person-zoom" in zooms, video=footage))
+        parts.extend(panels)
     hidden = []
     for g in graphics:
         parts.append(f'<div id="{g["id"]}" class="scene" style="z-index:{g["track"]}" data-composition-id="{g["id"]}" '
@@ -420,6 +455,7 @@ def page(look, layers, fonts, graphics=()):
     <script>
       (() => {{
         const tl = gsap.timeline({{ paused: true }});
+        {animation}
         const flips = {json.dumps(flips)};
         for (const [t, scale] of flips) tl.set({json.dumps(", ".join(zooms))}, {{ scale }}, t);
         for (const [a, b] of {json.dumps(hidden)}) {{ tl.set("#captions", {{ opacity: 0 }}, a); tl.set("#captions", {{ opacity: 1 }}, b); }}
@@ -440,8 +476,16 @@ def write(home, look, base, matte=None, graphics=None):
     os.replace(base, os.path.join(home, "assets", "base.mp4"))
     layers, files = [], {}
     style, size, scale = look["style"], look["size"], look["scale"]
+    if (look.get("reel") or look.get("scene")) and matte:
+        media = os.path.join(home, "assets", "base.mp4")
+        cached = matte[:-4] + ".webm"
+        if not os.path.exists(cached):
+            person_clip(media, matte, cached + ".part.webm", core.probe_size(media))
+            os.replace(cached + ".part.webm", cached)
+        shutil.copyfile(cached, os.path.join(home, "assets", "person.webm"))
+        layers.append(("person", "video", look["total"], 3))
     if look["magazine"]:
-        if matte:
+        if matte and not look.get("reel") and not look.get("scene"):
             back = Layer("behind", size, 1.0)
             behind(back, fonts, look, head_tops(matte, look))
             files["behind"] = back
@@ -452,8 +496,10 @@ def write(home, look, base, matte=None, graphics=None):
         editorial(front, fonts, look)
         files["captions"] = front
     elif look["spans"]:
-        front = Layer("captions", size, scale)
-        (word_looks if style in cap.WORD_STYLES else phrase_looks)(front, fonts, look)
+        text = look["text"]
+        front = Layer("captions", size, scale * text)
+        resized = {**look, "y": look["y"] / text, "stage": tuple(v / text for v in look["stage"])}
+        (word_looks if style in cap.WORD_STYLES else phrase_looks)(front, fonts, resized)
         files["captions"] = front
     if "captions" in files: layers.append(("captions", "captions", look["total"], 4))
     if look["hook"]:
@@ -468,6 +514,18 @@ def write(home, look, base, matte=None, graphics=None):
     with open(os.path.join(home, "hyperframes.json"), "w") as f:
         json.dump({"paths": {"blocks": "compositions", "assets": "assets"}, "media": {"autoProxy": True}}, f, indent=2)
     return layers
+
+
+def stills(home, times, out):
+    shutil.rmtree(out, ignore_errors=True)
+    env = {**os.environ, "HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
+    done = subprocess.run(["npx", "--yes", pinned(), "snapshot", "--at", ",".join(f"{t:g}" for t in times), "--keep", "--no-end", "-o", out],
+                          cwd=home, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    found = {t: os.path.join(out, f"at-{t:g}s.png") for t in times}
+    missing = [t for t, file in found.items() if not os.path.exists(file)]
+    if done.returncode or missing:
+        raise RuntimeError(reason((done.stdout + done.stderr).splitlines()) or f"no still at {missing}")
+    return [(t, found[t]) for t in times]
 
 
 def stage(home, made):
@@ -503,12 +561,12 @@ def render(home, out):
     env = {**os.environ, "HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
     workers = os.environ.get("CUTROOM_RENDER_WORKERS")
     roomy = ["--no-low-memory-mode", "--workers", workers] if workers else []
-    p = subprocess.Popen(["npx", "--yes", pinned(), "render", "-o", silent, "--quiet", "--quality", "draft", "--crf", "22", *roomy], cwd=home, env=env,
+    p = subprocess.Popen(["npx", "--yes", pinned(), "render", "-o", silent, "--quality", "draft", "--crf", "22", *roomy], cwd=home, env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
     said = []
     for line in p.stdout:
         sys.stderr.write(line)
-        said = [*said[-40:], line.strip()]
+        if line.strip() and "@hf-progress" not in line and "%" not in line: said = [*said[-40:], line.strip()]
     if p.wait():
         raise RuntimeError(reason(said) or f"hyperframes exited with {p.returncode}")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", os.path.join(home, "assets", "base.mp4"), "-map", "0:v",

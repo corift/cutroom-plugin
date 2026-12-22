@@ -1,8 +1,8 @@
 # TEMPLATE (from the Opus 5.5 reel, v4). Copy into <video folder>/edit/, then replace KEEPS/TIGHT with the new video's content.
 """v3 step 1: silence-snapped cut plan -> base_v3.mp4 (+ segments.json). --dry reports, --qa re-transcribes.
 Pauses are planned on the DRIED voice (cp.speech_env: Apple voice isolation, cached as <src>_iso100.wav) and trimmed to
-~0.16 s joins (MAX_PAUSE 0.25, HANDLE 0.08). Write KEEPS from the ElevenLabs Scribe transcript (verbatim: retakes,
-false starts and repeats show up; Groq hides them), and QA with Scribe too (ELEVENLABS_API_KEY in .env.local)."""
+~0.16 s joins (MAX_PAUSE 0.25, HANDLE 0.08). Write KEEPS from the cutplan.transcribe transcript (verbatim: retakes,
+false starts and repeats show up)."""
 import os, sys, json
 sys.path.insert(0, os.environ.get("CUTROOM_ENGINE", ""))  # packages/core/engine; the agent also sets PYTHONPATH
 from cutroom import cutplan as cp

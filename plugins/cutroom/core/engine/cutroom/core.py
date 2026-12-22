@@ -21,6 +21,7 @@ CODE = "/System/Library/Fonts/SFNSMono.ttf"
 HELV = _brand.font("caption", "/System/Library/Fonts/HelveticaNeue.ttc")             # index 1 = Bold (caption face)
 ASSETS = os.environ.get("CUTROOM_ASSETS") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets")
 TIKTOK = os.path.join(ASSETS, "fonts", "TikTokSans[opsz,slnt,wdth,wght].ttf")
+INSTRUMENT = os.path.join(ASSETS, "fonts", "InstrumentSerif-Italic.ttf")
 DISPLAY = _brand.font("display", TIKTOK)
 WEIGHTS = [("black", 900), ("heavy", 800), ("semibold", 600), ("bold", 700), ("medium", 500), ("light", 300)]
 
@@ -32,6 +33,7 @@ def display(size, weight=900):
 
 def _fallback(path, index):
     b = os.path.basename(path).lower()
+    if "newyorkitalic" in b: return INSTRUMENT, None
     weight = next((v for k, v in WEIGHTS if k in b), 700 if "helvetica" in b and index == 1 else 400)
     name = {900: "Bold", 800: "Bold", 700: "Bold", 600: "SemiBold", 500: "Medium"}.get(weight, "Regular")
     linux = ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf" if "mono" in b

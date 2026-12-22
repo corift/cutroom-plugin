@@ -98,7 +98,8 @@ def _title(html, effect, size):
 def _face(focus, size):
     w, h = size
     fx, fy = focus["cx"] * w, focus["cy"] * h
-    r = max((focus.get("bottom", focus["cy"] + 0.09) - focus["cy"]) * h, 0.06 * h)
+    chin = focus.get("bottom") or focus["cy"] + FACE["bottom"] - FACE["cy"]
+    r = max((chin - focus["cy"]) * h, 0.06 * h)
     return fx, fy, r
 
 

@@ -6,8 +6,7 @@ Rules this module enforces (see references/cut-rules.md):
     pause above SIL_DB and nothing gets trimmed
   * on face-visible sections, pauses > MAX_PAUSE are shortened, leaving HANDLE of air on both sides (~0.16 s joins)
   * inside `tight` windows (face covered by full-screen B-roll) pauses > 0.25 s are trimmed
-  * QA re-transcribes the assembled cut and fails on doubled words ("so so") / lost words. Use ElevenLabs Scribe:
-    it is verbatim (keeps repeats, false starts); Groq Whisper silently drops them, so its QA passes cuts that repeat
+  * QA re-transcribes the assembled cut and fails on doubled words ("so so") / lost words
 """
 import json, os, re, subprocess, tempfile, wave
 import numpy as np
@@ -23,21 +22,32 @@ SIL_DB = -42        # silence threshold on the RAW audio (dBFS)
 SIL_DB_DRY = -38    # silence threshold on the dried voice (speech_env)
 
 # ------------------------------------------------------------------ transcription
+VERBATIM = "Um, so, uh, I wanted to, I wanted to say, wait, let me start again. So, um, I wanted to say this."
+
 def transcribe(media, out_json, prompt=""):
     """Word-timestamped transcript -> {"text", "words": [{"word", "start", "end"}], "provider"}.
-    ElevenLabs Scribe when ELEVENLABS_API_KEY is set (more accurate on names, tighter word times),
-    else Groq whisper-large-v3 (GROQ_API_KEY). Keys are never printed. `prompt` only helps Groq."""
+    Groq whisper-large-v3 with a verbatim prompt, so repeats and false starts stay in: GROQ_API_KEY, else the
+    signed-in Cutroom account. ElevenLabs Scribe (ELEVENLABS_API_KEY) steps in when Groq is unavailable.
+    Keys are never printed. `prompt` adds names and spellings for Groq."""
     with tempfile.TemporaryDirectory() as td:
         mp3 = os.path.join(td, "a.mp3")
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", media, "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3], check=True)
-        if os.environ.get("ELEVENLABS_API_KEY"):
-            res = _scribe(mp3, td)
-        elif cutroom_site() and account.key():
-            res = _hosted(mp3, td)
-        elif os.environ.get("GROQ_API_KEY"):
-            res = _groq(mp3, td, prompt)
-        else:
-            raise RuntimeError("no transcription: sign in to Cutroom, or set ELEVENLABS_API_KEY or GROQ_API_KEY")
+        ways = []
+        if os.environ.get("GROQ_API_KEY"): ways.append(lambda: _groq(mp3, td, prompt))
+        if cutroom_site() and account.key(): ways.append(lambda: _hosted(mp3, td))
+        if os.environ.get("ELEVENLABS_API_KEY"): ways.append(lambda: _scribe(mp3, td))
+        if not ways: raise RuntimeError("no transcription: sign in to Cutroom, or set GROQ_API_KEY")
+        res, failed = None, []
+        for way in ways:
+            try:
+                res = way()
+                break
+            except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+                failed.append(str(error))
+        if res is None: raise RuntimeError("; ".join(failed))
+        if "groq" in str(res.get("provider", "")):
+            spoken = [w for w in res["words"] if any(c.isalnum() for c in w["word"])]
+            res["words"] = tightened(spoken, envelope(mp3))
     json.dump(res, open(out_json, "w"), indent=1)
     return res
 
@@ -45,8 +55,8 @@ def _curl_json(td, header, url, fields):
     # The key goes through a curl config file so it never shows up in the process list.
     cfg = os.path.join(td, "h")
     with open(cfg, "w") as f: f.write(f'header = "{header}"\n')
-    cmd = ["curl", "-s", "-K", cfg, url]
-    for k, v in fields: cmd += ["-F", f"{k}={v}"]
+    cmd = ["curl", "-s", "-m", "600", "--retry", "2", "-K", cfg, url]
+    for k, v in fields: cmd += ["-F" if k == "file" else "--form-string", f"{k}={v}"]
     return json.loads(subprocess.check_output(cmd))
 
 def _scribe(mp3, td):
@@ -72,8 +82,8 @@ def _hosted(mp3, td):
 
 def _groq(mp3, td, prompt):
     fields = [("model", "whisper-large-v3"), ("response_format", "verbose_json"),
-              ("timestamp_granularities[]", "word"), ("language", "en"), ("file", f"@{mp3}")]
-    if prompt: fields.append(("prompt", prompt))
+              ("timestamp_granularities[]", "word"), ("language", "en"), ("temperature", "0"),
+              ("prompt", f"{VERBATIM} {prompt}".strip()), ("file", f"@{mp3}")]
     res = _curl_json(td, f"Authorization: Bearer {os.environ['GROQ_API_KEY']}",
                      "https://api.groq.com/openai/v1/audio/transcriptions", fields)
     if "words" not in res: raise RuntimeError(f"transcription failed: {str(res)[:300]}")
@@ -114,6 +124,26 @@ def snap(t, env, window=0.15):
     cand = np.where(seg <= seg.min() + 1.5)[0] + i0
     best = cand[np.argmin(np.abs(cand * HOP - t))]
     return round(best * HOP, 3)
+
+def tightened(words, env):
+    """Whisper stretches a word over the silence beside it. Pull each word's edges back to where the voice is."""
+    if not len(env): return words
+    floor, loud = np.percentile(env, 5), np.percentile(env, 95)
+    quiet = silences(env, max(SIL_DB, floor + 0.3 * (loud - floor)), 0.14)
+    out = []
+    for w in words:
+        s, e = float(w["start"]), float(w["end"])
+        voiced, at = [], s
+        for a, b in quiet:
+            if b <= s or a >= e: continue
+            if a - at > 0.05: voiced.append((at, a))
+            at = max(at, b)
+        if e - at > 0.05: voiced.append((at, e))
+        if voiced:
+            ends = w["word"].strip()[-1:] in ".,?!"
+            s, e = voiced[0] if ends else max(voiced, key=lambda v: v[1] - v[0])
+        out.append({**w, "start": round(s, 3), "end": round(e, 3)})
+    return out
 
 # ------------------------------------------------------------------ planning
 def plan(keeps, env, tight=(), max_pause=MAX_PAUSE, tight_pause=TIGHT_PAUSE, handle=HANDLE, thresh=SIL_DB, words=()):
@@ -228,8 +258,6 @@ def qa(media, out_json, expected=""):
     res = transcribe(media, out_json)
     ws = [_norm(w["word"]) for w in res["words"]]
     issues = []
-    if "elevenlabs" not in str(res.get("provider", "")):
-        issues.append("QA ran on Groq Whisper, which drops repeated words: set ELEVENLABS_API_KEY for a verbatim check")
     for a, b in zip(res["words"], res["words"][1:]):          # dead air the planner missed
         if b["start"] - a["end"] > MAX_PAUSE + 0.1:
             issues.append(f"pause {b['start'] - a['end']:.2f}s at {a['end']:.2f}s ('{a['word'].strip()}' -> '{b['word'].strip()}')")

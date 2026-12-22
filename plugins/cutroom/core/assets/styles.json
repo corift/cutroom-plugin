@@ -168,5 +168,87 @@
    "title"
   ],
   "guide": "Quiet confidence. Almost nothing on screen but the words. One light leak at the close, or a single title on the product name. No flashes, circles or arrows."
+ },
+ "wordclones": {
+  "name": "Word Clones",
+  "like": [
+   "huge clones",
+   "word clones",
+   "text behind my head",
+   "huge behind my head",
+   "clone reveal"
+  ],
+  "template": "bold",
+  "pace": "tight",
+  "zoom": "none",
+  "effects_a_minute": 0,
+  "effects": [],
+  "recipe": true,
+  "guide": "Use emphasis for a short hero word, then the phrase where the copies arrive. One giant word grows behind the speaker, then two copies slide out. Pick a clean solo shot. Without a matte the word stays at the top."
+ },
+ "coverswitch": {
+  "name": "Cover Switch",
+  "like": [
+   "cover switch",
+   "magazine to thriller",
+   "fashion to thriller",
+   "magazine flip"
+  ],
+  "template": "clean",
+  "pace": "tight",
+  "zoom": "none",
+  "effects_a_minute": 0,
+  "effects": [],
+  "recipe": true,
+  "guide": "Use emphasis for a short masthead word, then a contrasting word at the turn. Warm magazine typography flips to a dark letterboxed title, then returns. Use a clear change of mood."
+ },
+ "threebeats": {
+  "name": "Three Beats",
+  "like": [
+   "three beats",
+   "make it viral breakdown",
+   "three step breakdown",
+   "make it viral template"
+  ],
+  "template": "bold",
+  "pace": "natural",
+  "zoom": "none",
+  "effects_a_minute": 0,
+  "effects": [],
+  "recipe": true,
+  "guide": "Use emphasis for a short premise, then three distinct step keywords in spoken order. Strike the premise, count in the fixes and let the payoff breathe. Keep the last intentional pause."
+ },
+ "wavecut": {
+  "name": "Wave Cut",
+  "like": [
+   "wave cut",
+   "dead air demo",
+   "dead air waveform",
+   "waveform splice"
+  ],
+  "template": "clean",
+  "pace": "tight",
+  "zoom": "none",
+  "effects_a_minute": 0,
+  "effects": [],
+  "recipe": true,
+  "guide": "Keep the words on both sides of a pause. The source waveform closes at a measured cut. Without a suitable cut it shows the actual waveform only. Never claim a time saving from a retake."
+ },
+ "splitreveal": {
+  "name": "Split Reveal",
+  "like": [
+   "split reveal",
+   "lemon split screen",
+   "lemon show",
+   "raw vs edited split",
+   "before and after split"
+  ],
+  "template": "bold",
+  "pace": "tight",
+  "zoom": "none",
+  "effects_a_minute": 0,
+  "effects": [],
+  "recipe": true,
+  "guide": "Use emphasis for the revealed object or concept. One synchronized take plays in both halves with a graded punch-in and title below. Keep the subject centered. Describe this as a styling comparison of the same cut."
  }
 }

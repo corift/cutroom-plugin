@@ -39,6 +39,7 @@ MARKER = brand.color("marker", (255, 214, 92))
 ACCENT = brand.color("accent", (214, 34, 34))
 BLACK = (0, 0, 0)
 STYLES["plain"] = STYLES["kallaway"]
+STYLES["phrase"] = {**STYLES["kallaway"], "max_words": 5, "max_chars": 20}
 GAP_BREAK = 0.30     # a pause this long always starts a new chunk
 HOLD = 0.35          # linger after the last word when followed by silence
 
@@ -71,24 +72,65 @@ def join_phrases(words, phrases):
             if [_n(w["w"]) for w in words[i:i + len(tg)]] == tg: hit = tg; break
         if hit:
             grp = words[i:i + len(hit)]
-            out.append({"w": " ".join(g["w"] for g in grp), "s": grp[0]["s"], "e": grp[-1]["e"], "em": True})
+            out.append({"w": " ".join(g["w"] for g in grp), "s": grp[0]["s"], "e": grp[-1]["e"], "em": True, "parts": grp})
             i += len(hit)
         else:
             out.append(dict(words[i])); i += 1
     return out
 
-def chunk(words, style="kallaway"):
-    """Phrase chunks: break on punctuation, pauses, word/char limits. Emphasis tokens stand alone."""
-    st = STYLES[style]
-    groups, cur = [], []
+EM_CHARS = 20
+ROOM = {"pop": 17, "box": 20, "rpn": 30}
+
+def _lines(parts, limit):
+    """Neighbouring words in as few lines as fit `limit` characters, the lines as even as they can be."""
+    size = lambda group: len(" ".join(w["w"] for w in group))
+    best = {0: (0, 0, [])}
+    for end in range(1, len(parts) + 1):
+        options = []
+        for start in range(end):
+            group = parts[start:end]
+            if len(group) > 1 and size(group) > limit: continue
+            lines, uneven, before = best[start]
+            options.append((lines + 1, uneven + size(group) ** 2, [*before, group]))
+        best[end] = min(options, key=lambda o: o[:2])
+    return best[len(parts)][2]
+
+def split_emphasis(words, style, size):
+    limit = min(max(STYLES[style]["max_chars"], EM_CHARS), ROOM.get(style, 30) / max(size, 1))
+    out = []
+    for w in words:
+        if not w.get("em") or len(w["w"]) <= limit:
+            out.append(w)
+            continue
+        lines = _lines(w["parts"], limit)
+        for k, line in enumerate(lines):
+            end = lines[k + 1][0]["s"] if k + 1 < len(lines) else w["e"]
+            out.append({"w": " ".join(x["w"] for x in line), "s": line[0]["s"], "e": end, "em": True, "parts": line})
+    return out
+
+def _phrases(words, limit):
+    groups, run = [], []
     for i, w in enumerate(words):
+        run.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if nxt is None or w.get("em") or nxt.get("em") or w["w"][-1] in ",.?!" or nxt["s"] - w["e"] > GAP_BREAK:
+            groups += _lines(run, limit)
+            run = []
+    return groups
+
+def chunk(words, style="kallaway", size=1):
+    """Phrase chunks: break on punctuation, pauses, word/char limits. Emphasis tokens stand alone, long ones line by line."""
+    st = STYLES[style]
+    words = split_emphasis(words, style, size)
+    groups, cur = (_phrases(words, st["max_chars"] / max(size, 1)) if style == "phrase" else []), []
+    for i, w in enumerate(words if style != "phrase" else []):
         if w.get("em") and cur: groups.append(cur); cur = []
         cur.append(w)
         nxt = words[i + 1] if i + 1 < len(words) else None
         txt = " ".join(x["w"] for x in cur)
         brk = (nxt is None or w.get("em") or nxt.get("em") or w["w"][-1] in ",.?!"
                or len(cur) >= st["max_words"] or nxt["s"] - w["e"] > GAP_BREAK
-               or len(txt + " " + nxt["w"]) > st["max_chars"])
+               or len(txt + " " + nxt["w"]) > st["max_chars"] / max(size, 1))
         if brk: groups.append(cur); cur = []
     spans = []
     for gi, g in enumerate(groups):
@@ -97,6 +139,7 @@ def chunk(words, style="kallaway"):
                       "text": " ".join(x["w"] for x in g), "em": any(x.get("em") for x in g), "words": g})
     return spans
 
+FIT = 0.94
 _cache = {}
 def _pill(im, px, py, r, alpha=225):
     """Wrap a text_img in a tight near-black rounded pill (for captions that sit on a seam)."""

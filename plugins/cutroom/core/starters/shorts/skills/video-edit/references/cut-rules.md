@@ -1,6 +1,6 @@
 # Cut rules
 
-> **Default for every video:** plan pauses on the dried voice, not the raw audio: `env, th = cp.speech_env(SRC)` then `cp.trim_edges(cp.plan(KEEPS, env, thresh=th), env, thresh=th)`. On the raw track, room tail sits above -42 dB and no pause is found, which leaves dead air at every join. Transcribe and QA with ElevenLabs Scribe: it's verbatim, so retakes and repeated words show up; Groq drops them.
+> **Default for every video:** plan pauses on the dried voice, not the raw audio: `env, th = cp.speech_env(SRC)` then `cp.trim_edges(cp.plan(KEEPS, env, thresh=th), env, thresh=th)`. On the raw track, room tail sits above -42 dB and no pause is found, which leaves dead air at every join. Transcribe and QA with `cutplan.transcribe`: it stays verbatim, so retakes and repeated words show up.
 
 These rules exist because cuts that are too tiny feel jarring, and a keep boundary that catches the start of a retake leaves a doubled word ("so so").
 

@@ -8,6 +8,8 @@
   python3 -m cutroom.autocut render VIDEO_DIR          edit.json -> edit/cut_vN.mp4 (+ cut.script.md, storyboard.json)
   python3 -m cutroom.autocut build VIDEO_DIR           edit.json -> edit/versions/vN, the composition only, staged as a live preview (no mp4)
   python3 -m cutroom.autocut export VIDEO_DIR N        edit/versions/vN -> edit/cut_vN.mp4
+  python3 -m cutroom.autocut scene VIDEO_DIR           start edit/scene.html, the HTML drawn around the speaker, from the current creator look
+  python3 -m cutroom.autocut frames VIDEO_DIR 1.2,4.5  stills of the edit as it stands -> edit/frames.jpg, no new version
   python3 -m cutroom.autocut check VIDEO_DIR           listen back to the cut: every join, clipped or stray words, what was heard
   python3 -m cutroom.autocut plan VIDEO_DIR            edit.json -> edit/plan_vN.json: the same cut as data, for a device to render
   python3 -m cutroom.autocut status VIDEO_DIR          one JSON line: clips, what is ingested, renders, settings
@@ -21,7 +23,7 @@ edit.json:
   trims      [[s, e]] source seconds removed inside kept sentences (stumbles, restarts)
   nudges     [{"edge": start|end, "at": source seconds, "by": seconds}] one cut edge moved: positive keeps more sound
   captions   {"style": plain|kallaway|pop|box|subtitle|rpn|spread|feature|masthead|none, "position": top|middle|bottom|null,
-              "emphasis": ["key phrase"], "fixes": {"heard": "meant"}}
+              "size": 0.6 to 1.6 (1 is the look's own), "emphasis": ["key phrase"], "fixes": {"heard": "meant"}}
   format     vertical | source              pace      tight | natural
   zoom       punch | none                   hook      text shown over the first seconds ("" for none)
   effects    [{"effect": title|flash|leak|circle|arrow, "on": "phrase as said", "text": "title words"}] library effects, each landing where its phrase is said
@@ -39,9 +41,10 @@ from .core import FPS, Reader, cover, display, font, mezzanine, probe_duration, 
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
 EDITORIAL = ("spread", "feature", "masthead")
 STYLES = ("plain", "kallaway", "pop", "box", "subtitle", "rpn", "none", *EDITORIAL)
+SIZES = (0.6, 1.6)
 POSITIONS = {"top": 0.2, "middle": 0.5, "bottom": 0.74}
 DEFAULTS = {"template": "clean", "cut": [], "auto": [], "trims": [], "nudges": [], "format": "vertical", "pace": "tight", "zoom": "none", "effects": [], "style": None, "hook": "",
-            "captions": {"style": "plain", "position": None, "emphasis": [], "fixes": {}}}
+            "captions": {"style": "plain", "position": None, "size": 1, "emphasis": [], "fixes": {}}}
 TEMPLATES = {
     "clean": {"captions": "plain", "pace": "tight", "zoom": "none", "format": "vertical", "hook": False},
     "punchy": {"captions": "pop", "pace": "tight", "zoom": "punch", "format": "vertical", "hook": True},
@@ -61,8 +64,11 @@ def style_named(name):
     want = re.sub(r"[^a-z0-9 ]", "", str(name or "").lower().replace(" style", "")).strip()
     for sid, g in STYLE_GUIDES.items():
         if want == sid or want in g["like"]: return sid
+    phrase = " " + " ".join(re.findall(r"[a-z0-9]+", str(name).lower())) + " "
     for sid, g in STYLE_GUIDES.items():
-        if any(k in want for k in g["like"]): return sid
+        if g.get("recipe") and any(f" {k} " in phrase for k in [sid, *g["like"]]): return sid
+    for sid, g in STYLE_GUIDES.items():
+        if not g.get("recipe") and any(k in want for k in g["like"]): return sid
     return None
 
 PACES = {"tight": dict(max_pause=0.25, handle=0.08), "natural": dict(max_pause=0.6, handle=0.16)}
@@ -262,8 +268,12 @@ def _shared(a, b):
 RESTART = {"wait", "hold", "sorry", "again", "redo", "restart", "scratch", "cut", "oops", "hang"}
 ASIDE = RESTART | {"on", "let", "me", "start", "that", "try", "one", "more", "time", "okay", "ok", "um", "uh", "hmm",
                    "actually", "no", "from", "the", "top", "i", "i'm", "gonna", "going", "to", "do", "it", "just", "a", "sec", "second", "so"}
+FILLER_LINES = {"yeah", "well", "right", "alright", "anyway", "like", "because", "then", "also", "basically"}
 DANGLING = {"and", "but", "so", "or", "because", "the", "a", "an", "to", "of", "my", "your", "with", "for", "in", "on", "at",
             "is", "was", "that", "if", "when", "like", "then", "i", "we", "you", "it's", "i'm"}
+
+def _whole(text, said):
+    return bool(said) and text[-1:] in ".?!" and len(said[0]) >= 4 and said[0] not in ASIDE | DANGLING | FILLER_LINES
 
 def retakes(sentences):
     """Sentence ids that look like an abandoned take of a later sentence: {id: reason}."""
@@ -286,7 +296,7 @@ def retakes(sentences):
         text = s["text"].strip().rstrip('"”')
         last = n == len(sentences) - 1
         if a and len(a) <= 7 and all(w in ASIDE for w in a) and any(w in RESTART for w in a): found[s["id"]] = "restart aside"
-        elif len(a) <= 1 and len(sentences) > 3: found[s["id"]] = "fragment"
+        elif len(a) <= 1 and len(sentences) > 3 and not _whole(text, a): found[s["id"]] = "fragment"
         elif re.search(r"(\.\.\.|…|--|—|-)[?!.]*$", text): found[s["id"]] = "trails off"
         elif last and len(sentences) > 3 and text[-1:] not in ".?!" and a and a[-1] in DANGLING: found[s["id"]] = "trails off"
         elif len(a) <= 2 and text[-1:] not in ".?!": found[s["id"]] = "false start"
@@ -363,16 +373,22 @@ def show(video):
         lines.append(f"#{s['id']} {mark} {_clock(s['s'])}  {s['text']}{why}")
     c = edit["captions"]
     lines += ["", f"settings: template={edit['template']}, captions={c['style']}" + (f" at {c['position']}" if c["position"] else "")
+              + f", caption size={c['size']:g}"
               + f", format={edit['format']}, pace={edit['pace']}, zoom={edit['zoom']}, hook={json.dumps(edit['hook'])}",
               f"emphasis={json.dumps(c['emphasis'])} fixes={json.dumps(c['fixes'])}",
               f"effects={json.dumps(edit['effects'])}", f"effects library: {fx.library()}",
               "styles: " + "; ".join(f"{k} ({', '.join(g['like'][:3])})" for k, g in STYLE_GUIDES.items()),
-              *([f"style {edit['style']}: about {STYLE_GUIDES[edit['style']]['effects_a_minute']} effects a minute from "
-                 f"{', '.join(STYLE_GUIDES[edit['style']]['effects'])}. {STYLE_GUIDES[edit['style']]['guide']}"] if edit.get("style") in STYLE_GUIDES else []),
+              *style_lines(edit.get("style")),
               f"{len(edit['trims'])} stumble(s) trimmed inside sentences."]
     if TEMPLATES.get(edit["template"], {}).get("hook") and not edit["hook"]:
         lines.append("This template opens with a hook title: write one (7 words or fewer).")
     return "\n".join(lines)
+
+def style_lines(sid):
+    guide = STYLE_GUIDES.get(sid)
+    if not guide: return []
+    direction = "built-in animation" if guide.get("recipe") else f"about {guide['effects_a_minute']} effects a minute from {', '.join(guide['effects'])}"
+    return [f"style {sid}: {direction}. {guide['guide']}"]
 
 def status(video):
     sentences, table = read(video, "sentences.json"), read(video, "clips.json", [])
@@ -393,7 +409,9 @@ def apply(video, patch):
     edit, sentences = load_edit(video), read(video, "sentences.json", [])
     ids = {s["id"] for s in sentences}
     cut = set(edit["cut"])
+    before = (edit.get("style"), edit["template"])
     if "template" in patch:
+        if STYLE_GUIDES.get(edit.get("style"), {}).get("recipe"): edit["style"] = None
         look = TEMPLATES.get(patch["template"])
         if not look: raise SystemExit(f"template is one of {', '.join(TEMPLATES)}")
         edit.update(template=patch["template"], pace=look["pace"], zoom=look["zoom"], format=look["format"])
@@ -408,7 +426,8 @@ def apply(video, patch):
         if sid:
             g, look = STYLE_GUIDES[sid], TEMPLATES[STYLE_GUIDES[sid]["template"]]
             edit.update(template=g["template"], pace=g["pace"], zoom=g["zoom"], format=look["format"])
-            edit["captions"]["style"] = look["captions"]
+            if not g.get("recipe") or edit["captions"]["style"] != "none":
+                edit["captions"]["style"] = look["captions"]
             if not look["hook"]: edit["hook"] = ""
     unknown = [i for i in [*patch.get("cut", []), *patch.get("keep", [])] if i not in ids]
     if unknown: raise SystemExit(f"no sentence {unknown}: ids run 1 to {len(sentences)}")
@@ -429,6 +448,9 @@ def apply(video, patch):
     if "position" in c:
         if c["position"] not in (None, *POSITIONS): raise SystemExit("captions.position is top, middle, bottom or null")
         edit["captions"]["position"] = c["position"]
+    if "size" in c: edit["captions"]["size"] = min(max(float(c["size"] or 1), SIZES[0]), SIZES[1])
+    if edit["captions"]["size"] != 1 and "size" in c and edit["captions"]["style"] in EDITORIAL:
+        raise SystemExit(f"the {edit['captions']['style']} captions have a fixed size: switch captions.style to resize them")
     if "emphasis" in c: edit["captions"]["emphasis"] = [str(p) for p in c["emphasis"]]
     if "fixes" in c: edit["captions"]["fixes"] = {**edit["captions"]["fixes"], **c["fixes"]}
     if "trims" in patch: edit["trims"] = [[float(a), float(b)] for a, b in patch["trims"]]
@@ -437,6 +459,7 @@ def apply(video, patch):
         edit["nudges"].append({"edge": n["edge"], "at": round(float(n["at"]), 3), "by": round(max(-0.4, min(0.4, float(n["by"]))), 3)})
     if patch.get("clear_nudges"): edit["nudges"] = []
     write(video, "edit.json", edit)
+    if (edit.get("style"), edit["template"]) != before: retire_scene(video)
     return edit
 
 # ------------------------------------------------------------------ render
@@ -718,7 +741,7 @@ def plan(video):
     c = edit["captions"]
     style = c["style"]
     spoken = out_words(words, meta, c["fixes"])
-    spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), "plain" if style in EDITORIAL else style)
+    spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), chunks_of(edit), c["size"])
     default_y = (0.78 if style == "subtitle" else 0.6) if h > w else 0.86
     focus = focus_of(video, (w, h)) if edit["zoom"] == "punch" or h > w else dict(FOCUS)
     if h > w: default_y = caption_y(default_y, focus, edit["zoom"] == "punch")
@@ -726,7 +749,7 @@ def plan(video):
     made = {"version": n, "size": [w, h], "frame": [sw, sh], "fps": FPS, "duration": round(total, 3),
             "footage": round(probe_duration(path(video, "source.mp4")), 1), "cuts": len(segs) - 1,
             "clips": read(video, "clips.json", []), "segments": meta,
-            "captions": {"style": "plain" if style in EDITORIAL else style, "y": POSITIONS[c["position"]] if c["position"] else default_y, "scale": min(w, h) / 1080,
+            "captions": {"style": "plain" if style in EDITORIAL else style, "y": POSITIONS[c["position"]] if c["position"] else default_y, "scale": min(w, h) / 1080 * c["size"],
                          "marker": list(cap.MARKER), "accent": list(cap.ACCENT),
                          "spans": [{"s": round(x["s"], 3), "e": round(x["e"], 3), "text": x["text"], "em": x["em"],
                                     "words": [{"w": k["w"], "s": round(k["s"], 3), "e": round(k["e"], 3)} for k in x["words"]]} for x in spans]},
@@ -739,7 +762,9 @@ def plan(video):
         cut = set(edit["cut"])
         f.write("\n".join(s["text"] for s in sentences if s["id"] not in cut) + "\n")
     return {"file": f"edit/plan_v{n}.json", "version": n, "duration": round(total, 1), "footage": made["footage"],
-            "cuts": len(segs) - 1, "size": [w, h], "device": True}
+            "cuts": len(segs) - 1, "size": [w, h], "device": True,
+            **({"fallback": "Device plans include the cut and captions only. Creator graphics require HTML rendering."}
+               if STYLE_GUIDES.get(edit.get("style"), {}).get("recipe") else {})}
 
 def graphics_of(video, effects=(), size=(1080, 1920), focus=None):
     listed = read(video, "graphics.json", [])
@@ -748,7 +773,8 @@ def graphics_of(video, effects=(), size=(1080, 1920), focus=None):
         if not os.path.exists(os.path.join(folder, f"{g['id']}.html")):
             raise RuntimeError(f"graphics.json lists {g['id']} but edit/graphics/{g['id']}.html is missing")
     listed = [*fx.write(path(video, "effects"), effects, size, focus), *listed]
-    return {"dir": folder, "list": listed} if listed else None
+    pictures = scene_of(video) and os.path.isdir(os.path.join(folder, "assets"))
+    return {"dir": folder, "list": listed} if listed or pictures else None
 
 def renderer():
     from . import htmlcut
@@ -757,12 +783,17 @@ def renderer():
     if not htmlcut.available(): return "pillow"
     return "html" if chosen == "html" or sys.platform == "darwin" else "pillow"
 
+def chunks_of(edit):
+    style = edit["captions"]["style"]
+    if style in ("plain", "kallaway") and STYLE_GUIDES.get(edit.get("style"), {}).get("recipe"): return "phrase"
+    return "plain" if style in EDITORIAL else style
+
 def look_of(video, edit, words, meta, total, size):
     w, h = size
     c = edit["captions"]
     style = c["style"]
     spoken = out_words(words, meta, c["fixes"])
-    spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), "plain" if style in EDITORIAL else style)
+    spans = [] if style == "none" else cap.chunk(cap.join_phrases(spoken, c["emphasis"]), chunks_of(edit), c["size"])
     scale = min(w, h) / 1080
     default_y = (0.78 if style == "subtitle" else 0.6) if h > w else 0.86
     focus = focus_of(video, size) if edit["zoom"] == "punch" or h > w else dict(FOCUS)
@@ -774,12 +805,53 @@ def look_of(video, edit, words, meta, total, size):
         from . import viral as V
         keys = {V.key_of(V.clean(k)) for p in c["emphasis"] for k in p.split()}
     return {"size": (w, h), "total": total, "style": style, "spoken": spoken, "words": spoken, "spans": spans, "scale": scale,
-            "y": y / scale, "stage": (w / scale, h / scale), "cy": y if c["position"] else None, "magazine": magazine, "keys": keys,
+            "y": y / scale, "stage": (w / scale, h / scale), "text": c["size"], "cy": y if c["position"] else None, "magazine": magazine, "keys": keys,
             "flips": zoom_points(meta, total, spoken, keys_of(edit)) if edit["zoom"] == "punch" else [], "zoom": ZOOM, "focus": focus,
             "hook": edit["hook"], "hook_end": min(edit.get("hook_seconds") or HOOK_SECONDS, total),
             "effects": effects_of(edit, spoken, total)}
 
-def render(video, export=True):
+def cut_picture(video, src, segs, base):
+    key = hashlib.sha1(json.dumps([segs, os.path.getmtime(src)]).encode()).hexdigest()
+    made, kept = path(video, "cut/assets/base.mp4"), read(video, "cut_key.json", {})
+    if kept.get("key") == key and os.path.exists(made):
+        os.replace(made, base)
+        return kept["meta"]
+    meta = cp.build(src, segs, base)
+    write(video, "cut_key.json", {"key": key, "meta": meta})
+    return meta
+
+def scene_of(video):
+    file = path(video, "scene.html")
+    if not os.path.exists(file): return None
+    with open(file) as f: return f.read()
+
+def retire_scene(video):
+    if os.path.exists(path(video, "scene.html")): os.replace(path(video, "scene.html"), path(video, "scene_before.html"))
+
+def scene(video):
+    """Start edit/scene.html from the current creator look, or from an empty scene."""
+    if scene_of(video): return {"file": "edit/scene.html", "kept": True}
+    return render(video, start=True)
+
+def frames(video, times):
+    """Stills of the edit as it stands, laid out with their times. Makes no version."""
+    return render(video, stills=times)
+
+def contact(shots, out, cols=4):
+    wide, gap, ims = 360, 8, []
+    for t, file in shots:
+        im = Image.open(file).convert("RGB")
+        ims.append((t, im.resize((wide, round(im.height * wide / im.width)), Image.LANCZOS)))
+    tall, cols = max(im.height for _, im in ims), min(cols, len(ims))
+    sheet = Image.new("RGB", (cols * (wide + gap) - gap, -(-len(ims) // cols) * (tall + 40)), (18, 18, 18))
+    d = ImageDraw.Draw(sheet)
+    for i, (t, im) in enumerate(ims):
+        x, y = i % cols * (wide + gap), i // cols * (tall + 40)
+        d.text((x + 6, y + 6), f"{t:.2f}s", font=font(HELV, 24), fill=(255, 255, 255))
+        sheet.paste(im, (x, y + 40))
+    sheet.save(out, quality=88)
+
+def render(video, export=True, stills=None, start=False):
     edit = load_edit(video)
     clock = [time.time()]
     prepare(video)
@@ -787,20 +859,64 @@ def render(video, export=True):
     segs, words, sentences = segments_of(video, edit)
     src = path(video, "source.mp4")
     base = path(video, "base.mp4")
-    meta = cp.build(src, segs, base)
+    meta = cut_picture(video, src, segs, base)
     clock.append(time.time())
     total = probe_duration(base)
     sw, sh = probe_size(base)
     size = (1080, 1920) if edit["format"] == "vertical" else (sw - sw % 2, sh - sh % 2)
     look = look_of(video, edit, words, meta, total, size)
+    look["scene"] = None if start else scene_of(video)
+    recipe = edit.get("style") if STYLE_GUIDES.get(edit.get("style"), {}).get("recipe") else None
     mask = person_mask(video, base, segs) if look["magazine"] and look["style"] == "masthead" else None
     n = next_version(video)
     out = path(video, f"cut_v{n}.mp4")
     drawn = renderer()
     fallback = None
+    if recipe:
+        from . import htmlcut, reels
+        if size != (1080, 1920) or not look["spoken"]:
+            fallback = "Creator graphics need a vertical edit with timed speech."
+        elif not htmlcut.available() or os.environ.get("CUTROOM_RENDERER", "").lower() == "pillow":
+            fallback = "Creator graphics need the HTML renderer."
+        else:
+            drawn = "html"
+            look["reel"] = reels.plan(dict(style=recipe, look=look, emphasis=edit["captions"]["emphasis"], meta=meta, source=src, words=words))
+            if recipe == "splitreveal" and not edit["captions"]["position"]: look["y"] = 930
+            if look["reel"]: reels.captions(look)
+            if not look["reel"]:
+                fallback = "No words found for creator graphics."
+            elif recipe == "wavecut":
+                wave = look["reel"]["wave"]
+                if not wave: fallback = "No measurable source audio for the waveform."
+                elif not wave["gap"]: fallback = "Showing the source waveform only. No suitable quiet cut was found."
+            if recipe in ("wordclones", "coverswitch") and not mask:
+                try:
+                    mask = person_mask(video, base, segs)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    fallback = "No subject mask. Using foreground type without cutouts."
+    if look["scene"] or start or stills:
+        from . import htmlcut
+        if not htmlcut.available(): raise SystemExit("the scene needs the HTML renderer")
+        drawn = "html"
+        if not mask and (start or 'of="person"' in (look["scene"] or "") or "#person" in (look["scene"] or "")):
+            try: mask = person_mask(video, base, segs)
+            except (OSError, RuntimeError, subprocess.SubprocessError): fallback = "No person cutout could be made for this video."
+    home = path(video, "cut")
+    if start:
+        from . import scenes
+        spare = path(video, "scene_fonts")
+        look["scene"] = scenes.starter(look=look, fonts=htmlcut.Fonts(spare), matte=bool(mask))
+        shutil.rmtree(spare, ignore_errors=True)
+        with open(path(video, "scene.html"), "w") as f: f.write(look["scene"])
+    if start or stills:
+        htmlcut.write(home, look, base, mask, graphics_of(video, look["effects"][0], size, look["focus"]))
+        told = {"duration": round(total, 1), "words": [[w["w"], round(w["s"], 2)] for w in look["spoken"]], **({"fallback": fallback} if fallback else {})}
+        if start: return {"file": "edit/scene.html", **told}
+        shots = htmlcut.stills(home, [t for t in stills if 0 <= t < total] or [total / 2], path(video, "frames"))
+        contact(shots, path(video, "frames.jpg"))
+        return {"sheet": "edit/frames.jpg", "stills": [os.path.relpath(f, video) for _, f in shots], **told}
     if drawn == "html":
         from . import htmlcut
-        home = path(video, "cut")
         try:
             htmlcut.write(home, look, base, mask, graphics_of(video, look["effects"][0], size, look["focus"]))
             made = {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)}
@@ -852,9 +968,10 @@ def draw(look, base, mask, out):
     if magazine:
         from . import viral as V
 
-    def sized(im):
-        if abs(scale - 1) < 0.02: return im
-        return im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS)
+    def sized(im, text=1):
+        k = min(scale * text, w * cap.FIT / im.width)
+        if abs(k - 1) < 0.02: return im
+        return im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.LANCZOS)
 
     @functools.lru_cache(maxsize=None)
     def hook_sized(): return sized(hook)
@@ -873,7 +990,7 @@ def draw(look, base, mask, out):
             fade = min(1.0, t / 0.18, (hook_end - t) / 0.2)
             stamp(canvas, im, w / 2 - im.width / 2, h * 0.13, fade)
         if span:
-            im = sized(caption_art(span, t, style))
+            im = sized(caption_art(span, t, style), look["text"])
             stamp(canvas, im, w / 2 - im.width / 2, y - im.height / 2)
         return canvas
 
@@ -910,7 +1027,7 @@ def person_mask(video, media, segs):
     out = path(video, name)
     if os.path.exists(out): return out
     for old in os.listdir(edit_dir(video)):
-        if old.startswith("mask_") and old.endswith(".mp4"): os.remove(path(video, old))
+        if old.startswith("mask_") and old.endswith((".mp4", ".webm")): os.remove(path(video, old))
     sw, sh = probe_size(media)
     mw, mh = sw // 2 - sw // 2 % 2, sh // 2 - sh // 2 % 2
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [ENGINE, os.environ.get("PYTHONPATH")]))}
@@ -1000,6 +1117,8 @@ def main(argv):
     elif cmd == "render": print(json.dumps(render(video)))
     elif cmd == "build": print(json.dumps(render(video, export=False)))
     elif cmd == "export": print(json.dumps(export(video, int(argv[2]))))
+    elif cmd == "scene": print(json.dumps(scene(video)))
+    elif cmd == "frames": print(json.dumps(frames(video, sorted({round(float(t), 2) for t in argv[2].split(",")})[:12])))
     elif cmd == "plan": print(json.dumps(plan(video)))
     elif cmd == "check": print(check(video))
     elif cmd == "sheet": print(json.dumps(sheet(video, *[a for a in argv[2:4] if a])))

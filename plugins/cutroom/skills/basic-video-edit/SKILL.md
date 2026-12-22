@@ -16,7 +16,7 @@ Everything runs through `$CUTROOM_CORE/skills/basic-video-edit/scripts/basic_edi
 
 1. **Set up and transcribe.**
    - Make a work folder next to the source: `edit/` (in a Cutroom project the source sits in `videos/YYYY-MM-DD-<slug>/`; for a loose file, `edit_<CLIPNAME>/` next to it).
-   - Run `basic_edit.py transcribe SRC transcript.json` (word timestamps). It uses ElevenLabs Scribe when `ELEVENLABS_API_KEY` is set (verbatim: retakes and repeated words show up), else Groq Whisper with `GROQ_API_KEY`. Keys are never printed.
+   - Run `basic_edit.py transcribe SRC transcript.json` (word timestamps). It uses Groq Whisper, prompted to keep retakes and repeated words. Keys are never printed.
    - Read the whole transcript. Mark retakes, false starts, repeated lines, dead air and off-topic chatter.
 2. **Write `keeps.json`**: a list of `[start, end]` pairs in source seconds, at sentence level.
    - When someone restarts a line, keep only the **last clean take**.
