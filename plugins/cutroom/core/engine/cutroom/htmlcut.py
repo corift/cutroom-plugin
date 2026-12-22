@@ -528,18 +528,35 @@ def stills(home, times, out):
     return [(t, found[t]) for t in times]
 
 
-def stage(home, made):
+def shrink(base, out, threads=0):
+    part = f"{out}.{os.getpid()}.part.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", base, "-vf",
+                    "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'", "-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", "26", "-g", "30", "-pix_fmt", "yuv420p", "-threads", str(threads), "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart", part], stdin=subprocess.DEVNULL, check=True)
+    os.replace(part, out)
+
+
+def stage(home, made, key, small=None, threads=0):
+    """The small copy people watch while the full file is made. It is kept while the cut stays the same."""
     out = os.path.join(os.path.dirname(os.path.abspath(home)), "live")
     os.makedirs(out, exist_ok=True)
     stamp = os.path.join(out, "stamp.json")
     if os.path.exists(stamp): os.remove(stamp)
+    copy, mark = os.path.join(out, "base.mp4"), os.path.join(out, "key")
+
+    def same():
+        if not os.path.exists(copy) or not os.path.exists(mark): return False
+        with open(mark) as f: return f.read() == key
 
     def run():
-        done = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", os.path.join(home, "assets", "base.mp4"), "-vf",
-                               "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'", "-c:v", "libx264", "-preset", "veryfast",
-                               "-crf", "26", "-g", "30", "-pix_fmt", "yuv420p", "-threads", "2", "-c:a", "aac", "-b:a", "128k",
-                               "-movflags", "+faststart", os.path.join(out, "base.mp4")], stdin=subprocess.DEVNULL)
-        if done.returncode: return
+        if not same():
+            if os.path.exists(mark): os.remove(mark)
+            try:
+                if small and os.path.exists(small): shutil.copyfile(small, copy)
+                else: shrink(os.path.join(home, "assets", "base.mp4"), copy, threads)
+            except subprocess.CalledProcessError: return
+            with open(mark, "w") as f: f.write(key)
         with open(stamp + ".part", "w") as f: json.dump({**made, "stamp": int(time.time() * 1000)}, f)
         os.replace(stamp + ".part", stamp)
 

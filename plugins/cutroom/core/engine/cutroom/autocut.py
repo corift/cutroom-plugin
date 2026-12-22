@@ -203,22 +203,28 @@ def pictured(video):
     return read(video, "joined.json") == _joined(read(video, "clips.json", []))
 
 @contextlib.contextmanager
-def _alone(video):
+def _alone(video, job="prepare"):
     os.makedirs(edit_dir(video), exist_ok=True)
-    with open(path(video, ".prepare.lock"), "w") as held:
+    with open(path(video, f".{job}.lock"), "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         yield
+
+def joined_now(video):
+    return [c["name"] for c in read(video, "clips.json", [])] == [os.path.basename(f) for f in clips(video)]
+
+def heard(video):
+    """The clip table, joining the sound first when the clips changed. Safe to call from two processes at once."""
+    with _alone(video, "hear"):
+        return read(video, "clips.json", []) if joined_now(video) and os.path.exists(sound(video)) else hear(video)
 
 def prepare(video):
     """Every clip scaled to one frame size and frame rate and joined into edit/source.mp4 under the sound hear() made.
     Clips are prepared one per ffmpeg process, several at once, and kept in edit/prepared so a retry resumes.
     Only one runs per folder: a second call waits for the first and finds the work done."""
     with _alone(video):
-        if pictured(video): return
+        if joined_now(video) and pictured(video): return
         files = clips(video)
-        table = read(video, "clips.json", [])
-        if not os.path.exists(path(video, "source.wav")) or [c["name"] for c in table] != [os.path.basename(f) for f in files]:
-            table = hear(video)
+        table = heard(video)
         frame = _frame(_display_size(files[0]))
         workers = max(1, min(len(files), (os.cpu_count() or 4) // 2))
         os.makedirs(path(video, "prepared"), exist_ok=True)
@@ -323,14 +329,12 @@ def restarts(words):
 def listen(video, first=None):
     """Join the sound of the clips and transcribe it. `first` is a patch applied only when this folder has no edit yet."""
     fresh = read(video, "edit.json") is None
-    heard = path(video, "transcript.json")
-    table = read(video, "clips.json", [])
-    current = [c["name"] for c in table] == [os.path.basename(f) for f in clips(video)]
-    if not current or not os.path.exists(sound(video)): table = hear(video)
-    if os.path.exists(heard) and os.path.getmtime(heard) >= os.path.getmtime(sound(video)):
+    words = path(video, "transcript.json")
+    table = heard(video)
+    if os.path.exists(words) and os.path.getmtime(words) >= os.path.getmtime(sound(video)):
         res = read(video, "transcript.json")
     else:
-        res = cp.transcribe(sound(video), heard)
+        res = cp.transcribe(sound(video), words)
     sentences = sentences_of(res["words"], table)
     write(video, "sentences.json", sentences)
     auto = retakes(sentences)
@@ -342,6 +346,11 @@ def listen(video, first=None):
     write(video, "edit.json", edit)
     if fresh and first: apply(video, first)
     return show(video)
+
+def listen_once(video, first=None):
+    """listen(), one at a time per folder: a second call waits for the first and shows what it heard."""
+    with _alone(video, "listen"):
+        return listen(video, first) if status(video)["stale"] else show(video)
 
 def ingest(video, first=None):
     shown = listen(video, first)
@@ -371,6 +380,10 @@ def show(video):
         mark = "CUT " if s["id"] in cut else "keep"
         why = f"  [{hints[str(s['id'])]}]" if str(s["id"]) in hints else ""
         lines.append(f"#{s['id']} {mark} {_clock(s['s'])}  {s['text']}{why}")
+    spoken = {s["clip"] for s in sentences}
+    for n, c in enumerate(table):
+        if n not in spoken:
+            lines.append(f"-- clip {n + 1}: {c['name']}: nobody speaks in it, so it is NOT in the cut. Tell the person in your reply.")
     c = edit["captions"]
     lines += ["", f"settings: template={edit['template']}, captions={c['style']}" + (f" at {c['position']}" if c["position"] else "")
               + f", caption size={c['size']:g}"
@@ -379,7 +392,9 @@ def show(video):
               f"effects={json.dumps(edit['effects'])}", f"effects library: {fx.library()}",
               "styles: " + "; ".join(f"{k} ({', '.join(g['like'][:3])})" for k, g in STYLE_GUIDES.items()),
               *style_lines(edit.get("style")),
-              f"{len(edit['trims'])} stumble(s) trimmed inside sentences."]
+              f"{len(edit['trims'])} stumble(s) trimmed inside sentences.",
+              f"Pauses are already out: at pace={edit['pace']} every silence over {PACES[edit['pace']]['max_pause']:g}s, "
+              "inside a sentence or between two, is closed up when the video is made. There is nothing to measure or cut by hand."]
     if TEMPLATES.get(edit["template"], {}).get("hook") and not edit["hook"]:
         lines.append("This template opens with a hook title: write one (7 words or fewer).")
     return "\n".join(lines)
@@ -810,13 +825,41 @@ def look_of(video, edit, words, meta, total, size):
             "hook": edit["hook"], "hook_end": min(edit.get("hook_seconds") or HOOK_SECONDS, total),
             "effects": effects_of(edit, spoken, total)}
 
+def cut_key(video, segs):
+    return hashlib.sha1(json.dumps([segs, os.path.getmtime(sound(video))]).encode()).hexdigest()
+
+def ahead(video):
+    """Make the first cut while nobody is waiting for it: render() takes it when the edit still cuts the same way."""
+    with _alone(video, "ahead"):
+        if versions(video): return
+        segs, _, _ = segments_of(video, load_edit(video))
+        key = cut_key(video, segs)
+        if "meta" in read(video, "ahead.json", {}) and read(video, "ahead.json")["key"] == key: return
+        write(video, "ahead.json", {"key": key})
+        prepare(video)
+        from . import htmlcut
+        os.makedirs(path(video, "ahead"), exist_ok=True)
+        base = path(video, "ahead/base.mp4")
+        meta = cp.build(path(video, "source.mp4"), segs, base)
+        htmlcut.shrink(base, path(video, "ahead/live.mp4"))
+        write(video, "ahead.json", {"key": key, "meta": meta})
+
+def taken_ahead(video, key, base):
+    if read(video, "ahead.json", {}).get("key") != key: return None
+    with _alone(video, "ahead"):
+        meta = read(video, "ahead.json", {}).get("meta")
+        if not meta or not os.path.exists(path(video, "ahead/base.mp4")): return None
+        os.replace(path(video, "ahead/base.mp4"), base)
+        shutil.copyfile(path(video, "ahead/segments.json"), path(video, "segments.json"))
+        return meta
+
 def cut_picture(video, src, segs, base):
-    key = hashlib.sha1(json.dumps([segs, os.path.getmtime(src)]).encode()).hexdigest()
+    key = cut_key(video, segs)
     made, kept = path(video, "cut/assets/base.mp4"), read(video, "cut_key.json", {})
     if kept.get("key") == key and os.path.exists(made):
         os.replace(made, base)
         return kept["meta"]
-    meta = cp.build(src, segs, base)
+    meta = taken_ahead(video, key, base) or cp.build(src, segs, base)
     write(video, "cut_key.json", {"key": key, "meta": meta})
     return meta
 
@@ -854,9 +897,9 @@ def contact(shots, out, cols=4):
 def render(video, export=True, stills=None, start=False):
     edit = load_edit(video)
     clock = [time.time()]
+    segs, words, sentences = segments_of(video, edit)
     prepare(video)
     clock.append(time.time())
-    segs, words, sentences = segments_of(video, edit)
     src = path(video, "source.mp4")
     base = path(video, "base.mp4")
     meta = cut_picture(video, src, segs, base)
@@ -920,7 +963,9 @@ def render(video, export=True, stills=None, start=False):
         try:
             htmlcut.write(home, look, base, mask, graphics_of(video, look["effects"][0], size, look["focus"]))
             made = {"version": n, "duration": round(total, 1), "footage": round(probe_duration(src), 1)}
-            staged = htmlcut.stage(home, made) if os.environ.get("CUTROOM_STAGE") or not export else None
+            key = cut_key(video, segs)
+            small = path(video, "ahead/live.mp4") if read(video, "ahead.json", {}).get("key") == key else None
+            staged = htmlcut.stage(home, made, key, small, 2 if export else 0) if os.environ.get("CUTROOM_STAGE") or not export else None
             if export: htmlcut.render(home, out)
             else:
                 shutil.copytree(home, path(video, f"versions/v{n}"), dirs_exist_ok=True,
@@ -1108,8 +1153,9 @@ def reference(video, name):
 def main(argv):
     if len(argv) < 2: print(__doc__); return 1
     cmd, video = argv[0], argv[1]
-    if cmd in ("ingest", "listen"): print((ingest if cmd == "ingest" else listen)(video, json.loads(argv[2]) if len(argv) > 2 and argv[2] else None))
+    if cmd in ("ingest", "listen"): print((ingest if cmd == "ingest" else listen_once)(video, json.loads(argv[2]) if len(argv) > 2 and argv[2] else None))
     elif cmd == "prepare": prepare(video); print(json.dumps({"pictured": pictured(video)}))
+    elif cmd == "ahead": ahead(video)
     elif cmd == "status": print(json.dumps(status(video)))
     elif cmd == "show": print(show(video))
     elif cmd == "set":
