@@ -4,6 +4,7 @@ The page holds the cut footage, the punch-in as a scale on it, the captions and 
 same fonts, sizes and timings as the Pillow renderer in autocut.py, so either one makes the same video.
 """
 import html, json, os, re, shutil, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import brand, captions as cap, core
 from .core import FPS
@@ -516,8 +517,20 @@ def write(home, look, base, matte=None, graphics=None):
     return layers
 
 
+def batches(times, cores):
+    """The times in runs of neighbours, one browser each: starting a browser costs about as much as four stills."""
+    count = max(1, min(cores // 2, 3, len(times) // 3))
+    step = -(-len(times) // count)
+    return [times[i:i + step] for i in range(0, len(times), step)]
+
 def stills(home, times, out):
     shutil.rmtree(out, ignore_errors=True)
+    runs = batches(times, os.cpu_count() or 1)
+    with ThreadPoolExecutor(len(runs)) as pool:
+        return [shot for run in pool.map(lambda run: snapshot(home, run, out), runs) for shot in run]
+
+def snapshot(home, times, out):
+    out = os.path.join(out, f"{times[0]:g}")
     env = {**os.environ, "HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
     done = subprocess.run(["npx", "--yes", pinned(), "snapshot", "--at", ",".join(f"{t:g}" for t in times), "--keep", "--no-end", "-o", out],
                           cwd=home, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)

@@ -14,6 +14,7 @@
   python3 -m cutroom.autocut plan VIDEO_DIR            edit.json -> edit/plan_vN.json: the same cut as data, for a device to render
   python3 -m cutroom.autocut status VIDEO_DIR          one JSON line: clips, what is ingested, renders, settings
   python3 -m cutroom.autocut sheet VIDEO_DIR [FILE] [FPS]   a contact sheet of FILE (default: the latest render, else the source) -> edit/sheet_*.jpg
+  python3 -m cutroom.autocut action VIDEO_DIR          the whole footage a picture a second with source times -> edit/action_N.jpg, for choosing moments
   python3 -m cutroom.autocut adopt VIDEO_DIR FILE      a video made outside render becomes the next edit/cut_vN.mp4
   python3 -m cutroom.autocut reference VIDEO_DIR NAME  clips/NAME is a video to imitate, not footage: left out of the edit, measured (shots, pace, shape) and laid out as edit/sheet_*.jpg
 
@@ -22,6 +23,8 @@ edit.json:
   cut        sentence ids left out          auto      ids the retake detector cut (a subset of cut)
   trims      [[s, e]] source seconds removed inside kept sentences (stumbles, restarts)
   nudges     [{"edge": start|end, "at": source seconds, "by": seconds}] one cut edge moved: positive keeps more sound
+  moments    [[s, e]] source seconds kept whole for the picture, speech or not: no pause inside is closed up
+  drops      [[s, e]] source seconds always left out, even inside a kept sentence or moment
   captions   {"style": plain|kallaway|pop|box|subtitle|rpn|spread|feature|masthead|none, "position": top|middle|bottom|null,
               "size": 0.6 to 1.6 (1 is the look's own), "emphasis": ["key phrase"], "fixes": {"heard": "meant"}}
   format     vertical | source              pace      tight | natural
@@ -43,7 +46,7 @@ EDITORIAL = ("spread", "feature", "masthead")
 STYLES = ("plain", "kallaway", "pop", "box", "subtitle", "rpn", "none", *EDITORIAL)
 SIZES = (0.6, 1.6)
 POSITIONS = {"top": 0.2, "middle": 0.5, "bottom": 0.74}
-DEFAULTS = {"template": "clean", "cut": [], "auto": [], "trims": [], "nudges": [], "format": "vertical", "pace": "tight", "zoom": "none", "effects": [], "style": None, "hook": "",
+DEFAULTS = {"template": "clean", "cut": [], "auto": [], "trims": [], "nudges": [], "moments": [], "drops": [], "format": "vertical", "pace": "tight", "zoom": "none", "effects": [], "style": None, "hook": "",
             "captions": {"style": "plain", "position": None, "size": 1, "emphasis": [], "fixes": {}}}
 TEMPLATES = {
     "clean": {"captions": "plain", "pace": "tight", "zoom": "none", "format": "vertical", "hook": False},
@@ -83,6 +86,12 @@ SWING = 1.75
 OPENS_BY = 1.5
 FOCUS = {"cx": 0.5, "cy": 0.38, "bottom": None}
 FACE_SAMPLES = 9
+WORDLESS = 2.5
+BRIDGE = 0.12
+CLOSING = 0.05
+ACTION_PAGE = 32
+ACTION_PAGES = 4
+MOSTLY_TALK = 0.6
 
 # ------------------------------------------------------------------ files
 def edit_dir(video): return os.path.join(video, "edit")
@@ -340,7 +349,7 @@ def listen(video, first=None):
     auto = retakes(sentences)
     write(video, "hints.json", {str(k): v for k, v in auto.items()})
     previous = read(video, "edit.json", {})
-    edit = {**load_edit(video), "cut": sorted(auto), "auto": sorted(auto), "trims": restarts(res["words"]), "nudges": []}
+    edit = {**load_edit(video), "cut": sorted(auto), "auto": sorted(auto), "trims": restarts(res["words"]), "nudges": [], "moments": [], "drops": []}
     for k in ("format", "pace", "zoom", "hook", "captions"):
         if k in previous: edit[k] = previous[k]
     write(video, "edit.json", edit)
@@ -360,11 +369,27 @@ def ingest(video, first=None):
 # ------------------------------------------------------------------ show / set
 def _clock(t): return f"{int(t // 60)}:{t % 60:04.1f}"
 
+def united(ranges, bridge=0.0):
+    out = []
+    for a, b in sorted(tuple(r) for r in ranges):
+        if out and a <= out[-1][1] + bridge: out[-1] = (out[-1][0], max(out[-1][1], b))
+        else: out.append((a, b))
+    return out
+
+def without(ranges, holes):
+    for x, y in united(holes):
+        ranges = [part for a, b in ranges for part in ((a, min(b, x)), (max(a, y), b)) if part[1] > part[0]]
+    return ranges
+
 def kept_seconds(sentences, edit):
     cut = set(edit["cut"])
-    total = sum(s["e"] - s["s"] for s in sentences if s["id"] not in cut)
-    return total - sum(e - s for s, e in edit["trims"]
-                       if any(x["id"] not in cut and x["s"] <= s and e <= x["e"] + 0.5 for x in sentences))
+    spoken = without([(s["s"], s["e"]) for s in sentences if s["id"] not in cut], edit["trims"])
+    return sum(b - a for a, b in without(united([*spoken, *edit["moments"]]), edit["drops"]))
+
+def wordless(sentences, total):
+    """Stretches of footage where nobody is heard: the action between the lines."""
+    edges = [0.0, *(t for s in sentences for t in (s["s"], s["e"])), total]
+    return [(a, b) for a, b in zip(edges[::2], edges[1::2]) if b - a >= WORDLESS]
 
 def show(video):
     sentences, edit = read(video, "sentences.json"), load_edit(video)
@@ -373,17 +398,28 @@ def show(video):
     cut = set(edit["cut"])
     lines = [f"{len(table)} clip(s), {_clock(sum(c['duration'] for c in table))} of footage, "
              f"{len(sentences)} sentences, about {_clock(kept_seconds(sentences, edit))} kept.", ""]
-    clip = -1
+    total = sum(c["duration"] for c in table)
+    quiet = wordless(sentences, total)
+    seen = united([*edit["moments"]])
+    silent = [f"     {_clock(a)} to {_clock(b)}  no speech" + (", in a kept moment" if any(x < b and y > a for x, y in seen) else ", NOT in the cut")
+              for a, b in quiet]
+    clip, waiting = -1, list(zip(quiet, silent))
     for s in sentences:
+        while waiting and waiting[0][0][0] < s["s"]: lines.append(waiting.pop(0)[1])
         if s["clip"] != clip and len(table) > 1:
             clip = s["clip"]; lines.append(f"-- clip {clip + 1}: {table[clip]['name']}")
         mark = "CUT " if s["id"] in cut else "keep"
         why = f"  [{hints[str(s['id'])]}]" if str(s["id"]) in hints else ""
         lines.append(f"#{s['id']} {mark} {_clock(s['s'])}  {s['text']}{why}")
+    lines += [line for _, line in waiting]
     spoken = {s["clip"] for s in sentences}
     for n, c in enumerate(table):
-        if n not in spoken:
-            lines.append(f"-- clip {n + 1}: {c['name']}: nobody speaks in it, so it is NOT in the cut. Tell the person in your reply.")
+        if n not in spoken and not any(a < c["start"] + c["duration"] and b > c["start"] for a, b in seen):
+            lines.append(f"-- clip {n + 1}: {c['name']} ({_clock(c['start'])} to {_clock(c['start'] + c['duration'])}): nobody speaks in it, so it is NOT in the cut. "
+                         "Keep its best part with moments, or tell the person in your reply.")
+    talk = sum(s["e"] - s["s"] for s in sentences)
+    if total and talk / total < MOSTLY_TALK:
+        lines += ["", f"Only {talk / total:.0%} of this footage is speech, so the picture matters more than the words. Run the action command, open its pages and keep the best action with moments."]
     c = edit["captions"]
     lines += ["", f"settings: template={edit['template']}, captions={c['style']}" + (f" at {c['position']}" if c["position"] else "")
               + f", caption size={c['size']:g}"
@@ -392,9 +428,10 @@ def show(video):
               f"effects={json.dumps(edit['effects'])}", f"effects library: {fx.library()}",
               "styles: " + "; ".join(f"{k} ({', '.join(g['like'][:3])})" for k, g in STYLE_GUIDES.items()),
               *style_lines(edit.get("style")),
+              f"moments={json.dumps(edit['moments'])} drops={json.dumps(edit['drops'])} (source seconds)",
               f"{len(edit['trims'])} stumble(s) trimmed inside sentences.",
               f"Pauses are already out: at pace={edit['pace']} every silence over {PACES[edit['pace']]['max_pause']:g}s, "
-              "inside a sentence or between two, is closed up when the video is made. There is nothing to measure or cut by hand."]
+              "inside a sentence or between two, is closed up when the video is made, except inside moments. There is nothing to measure or cut by hand."]
     if TEMPLATES.get(edit["template"], {}).get("hook") and not edit["hook"]:
         lines.append("This template opens with a hook title: write one (7 words or fewer).")
     return "\n".join(lines)
@@ -418,6 +455,14 @@ def status(video):
             "duration": round(probe_duration(path(video, latest)), 1) if latest else planned["duration"] if planned else 0,
             "settings": {"template": edit["template"], "captions": edit["captions"]["style"], "format": edit["format"],
                          "pace": edit["pace"], "zoom": edit["zoom"], "hook": edit["hook"]}}
+
+def stretches(ranges, total, name):
+    found = []
+    for a, b in ranges:
+        a, b = max(0.0, float(a)), min(total, float(b))
+        if b - a < 0.2: raise SystemExit(f"{name} are source seconds, start before end, inside the {total:.1f}s of footage")
+        found.append((round(a, 3), round(b, 3)))
+    return [list(x) for x in united(found)]
 
 def apply(video, patch):
     """Merge a patch into edit.json. `cut` and `keep` are lists of sentence ids; the rest replaces settings."""
@@ -469,6 +514,8 @@ def apply(video, patch):
     if "emphasis" in c: edit["captions"]["emphasis"] = [str(p) for p in c["emphasis"]]
     if "fixes" in c: edit["captions"]["fixes"] = {**edit["captions"]["fixes"], **c["fixes"]}
     if "trims" in patch: edit["trims"] = [[float(a), float(b)] for a, b in patch["trims"]]
+    for k in ("moments", "drops"):
+        if k in patch: edit[k] = stretches(patch[k], sum(c["duration"] for c in read(video, "clips.json", [])), k)
     for n in patch.get("nudges", []):
         if n.get("edge") not in ("start", "end"): raise SystemExit("nudge edge is start or end")
         edit["nudges"].append({"edge": n["edge"], "at": round(float(n["at"]), 3), "by": round(max(-0.4, min(0.4, float(n["by"]))), 3)})
@@ -664,11 +711,24 @@ def segments_of(video, edit):
     if sentences is None: raise SystemExit("nothing ingested yet: run ingest first")
     words = read(video, "transcript.json")["words"]
     keeps = keeps_of(sentences, words, edit)
-    if not keeps: raise SystemExit("every sentence is cut: keep at least one")
+    if not keeps and not edit["moments"]: raise SystemExit("nothing is kept: keep a sentence or a moment")
     env, thresh = cp.speech_env(sound(video))
     spoken = [(w["start"], w["end"]) for w in words]
     segs = cp.trim_edges(cp.plan(keeps, env, thresh=thresh, words=spoken, **PACES[edit["pace"]]), env, thresh=thresh, words=spoken)
-    return nudged(segs, edit["nudges"]), words, sentences
+    segs = pictured_cut(nudged(segs, edit["nudges"]), edit, spoken)
+    if not segs: raise SystemExit("the drops remove everything that was kept")
+    return segs, words, sentences
+
+def pictured_cut(segs, edit, spoken):
+    """The spoken cut with the moments added whole and the drops taken out. A moment never starts or ends mid-word."""
+    if not edit["moments"] and not edit["drops"]: return segs
+    whole = []
+    for a, b in edit["moments"]:
+        a = min([a, *(s for s, e in spoken if s < a < e)])
+        b = max([b, *(e for s, e in spoken if s < b < e)])
+        whole.append((a, b))
+    joined = united([*segs, *whole], BRIDGE) if whole else segs
+    return [(round(a, 3), round(b, 3)) for a, b in without(joined, edit["drops"]) if b - a > 0.15]
 
 def nudged(segs, nudges):
     """Move single cut edges: each nudge finds the edge within 0.3 s of `at` and keeps `by` more seconds of sound there."""
@@ -880,6 +940,59 @@ def frames(video, times):
     """Stills of the edit as it stands, laid out with their times. Makes no version."""
     return render(video, stills=times)
 
+def laid(segs):
+    """Where each kept stretch lands in the cut, before the cut is made."""
+    out, meta = 0.0, []
+    for s, e in segs:
+        meta.append({"src_start": s, "src_end": e, "out_start": round(out, 4)})
+        out += e - s
+    return meta, out
+
+def pieces(meta):
+    return [[round(m["out_start"], 2), m["src_start"], m["src_end"]] for m in meta]
+
+def source_time(t, meta):
+    m = [m for m in meta if m["out_start"] <= t][-1]
+    return min(m["src_start"] + t - m["out_start"], m["src_end"] - 1 / FPS)
+
+def undrawn(video, edit, look):
+    """True when the video is only the footage cut together, so its stills are the footage's own frames."""
+    recipe = STYLE_GUIDES.get(edit.get("style"), {}).get("recipe")
+    return not (recipe or look["spans"] or look["hook"] or look["flips"] or look["magazine"] or look["effects"][0]
+                or read(video, "graphics.json", []) or scene_of(video))
+
+def footage_stills(video, segs, edit, words, times):
+    """Stills straight from the footage in under a second, or None when the edit draws anything over it."""
+    src = path(video, "source.mp4")
+    sw, sh = probe_size(src)
+    size = (1080, 1920) if edit["format"] == "vertical" else (sw - sw % 2, sh - sh % 2)
+    if size != (sw, sh): return None
+    meta, total = laid(segs)
+    look = look_of(video, edit, words, meta, total, size)
+    if not undrawn(video, edit, look): return None
+    out = path(video, "frames")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    def still(t):
+        file = os.path.join(out, f"at-{t:g}s.png")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{source_time(t, meta):.3f}", "-i", src, "-frames:v", "1", file], check=True)
+        return t, file
+    with ThreadPoolExecutor(4) as pool: shots = list(pool.map(still, with_closing(times, total)))
+    return sheet_of(video, shots, look, meta, total)
+
+def sheet_of(video, shots, look, meta, total, fallback=None):
+    contact(shots, path(video, "frames.jpg"))
+    return {"sheet": "edit/frames.jpg", "stills": [os.path.relpath(f, video) for _, f in shots],
+            "pieces": pieces(meta), **told_of(look, total, fallback)}
+
+def told_of(look, total, fallback=None):
+    return {"duration": round(total, 1), "words": [[w["w"], round(w["s"], 2)] for w in look["spoken"]], **({"fallback": fallback} if fallback else {})}
+
+def with_closing(times, total):
+    """The times asked for plus the last thing people see, which is where a cut most often goes wrong."""
+    closing = round(max(0.0, total - CLOSING), 2)
+    return sorted({t for t in times if 0 <= t < total and abs(t - closing) > 0.1} | {closing})
+
 def contact(shots, out, cols=4):
     wide, gap, ims = 360, 8, []
     for t, file in shots:
@@ -900,6 +1013,8 @@ def render(video, export=True, stills=None, start=False):
     segs, words, sentences = segments_of(video, edit)
     prepare(video)
     clock.append(time.time())
+    direct = footage_stills(video, segs, edit, words, stills) if stills else None
+    if direct: return direct
     src = path(video, "source.mp4")
     base = path(video, "base.mp4")
     meta = cut_picture(video, src, segs, base)
@@ -953,11 +1068,9 @@ def render(video, export=True, stills=None, start=False):
         with open(path(video, "scene.html"), "w") as f: f.write(look["scene"])
     if start or stills:
         htmlcut.write(home, look, base, mask, graphics_of(video, look["effects"][0], size, look["focus"]))
-        told = {"duration": round(total, 1), "words": [[w["w"], round(w["s"], 2)] for w in look["spoken"]], **({"fallback": fallback} if fallback else {})}
-        if start: return {"file": "edit/scene.html", **told}
-        shots = htmlcut.stills(home, [t for t in stills if 0 <= t < total] or [total / 2], path(video, "frames"))
-        contact(shots, path(video, "frames.jpg"))
-        return {"sheet": "edit/frames.jpg", "stills": [os.path.relpath(f, video) for _, f in shots], **told}
+        if start: return {"file": "edit/scene.html", **told_of(look, total, fallback)}
+        shots = htmlcut.stills(home, with_closing(stills, total), path(video, "frames"))
+        return sheet_of(video, shots, look, meta, total, fallback)
     if drawn == "html":
         from . import htmlcut
         try:
@@ -1085,6 +1198,33 @@ def person_mask(video, media, segs):
     os.replace(part, out)
     return out
 
+def action_pages(total):
+    """(start, step, pictures) for each page of the close look: a picture a second, further apart in long footage."""
+    step = max(1.0, total / (ACTION_PAGE * ACTION_PAGES))
+    count = max(1, round(total / step))
+    return [(first * step, step, min(ACTION_PAGE, count - first)) for first in range(0, count, ACTION_PAGE)]
+
+def action(video):
+    """The whole footage close up, a picture a second with its source time, for choosing moments."""
+    prepare(video)
+    media, cols, gap, tall = path(video, "source.mp4"), 8, 4, 360
+    def page(numbered):
+        n, (start, step, count) = numbered
+        out = path(video, f"action_{n}.jpg")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{count * step:.3f}", "-i", media, "-frames:v", "1", "-vf",
+                        f"fps=1/{step:.3f},scale=-2:{tall},tile={cols}x{-(-count // cols)}:padding={gap}", "-q:v", "4", out], check=True)
+        im = Image.open(out).convert("RGB")
+        d, wide = ImageDraw.Draw(im), (im.width - gap * (cols - 1)) / cols
+        for i in range(count):
+            x, y, said = (i % cols) * (wide + gap) + 6, (i // cols) * (tall + gap) + 6, f"{start + (i + 0.5) * step:.1f}"
+            d.rectangle((x, y, x + 12 * len(said) + 8, y + 26), fill=(0, 0, 0))
+            d.text((x + 4, y + 2), said, font=font(HELV, 20), fill=(255, 255, 255))
+        im.save(out, quality=85)
+        return out
+    pages = action_pages(probe_duration(media))
+    with ThreadPoolExecutor(len(pages)) as pool:
+        return {"files": list(pool.map(page, enumerate(pages, 1))), "times": "source seconds", "every": round(pages[0][1], 2)}
+
 def sheet(video, media=None, fps=None):
     now = status(video)
     latest = now["latest"]
@@ -1168,6 +1308,7 @@ def main(argv):
     elif cmd == "plan": print(json.dumps(plan(video)))
     elif cmd == "check": print(check(video))
     elif cmd == "sheet": print(json.dumps(sheet(video, *[a for a in argv[2:4] if a])))
+    elif cmd == "action": print(json.dumps(action(video)))
     elif cmd == "adopt": print(json.dumps(adopt(video, argv[2])))
     elif cmd == "reference": print(json.dumps(reference(video, argv[2])))
     else: print(__doc__); return 1

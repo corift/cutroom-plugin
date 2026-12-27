@@ -69,7 +69,7 @@ Read `references/style-guide.md` (the default spec and the general craft default
   - SF Pro for UI and numbers
   - SF Mono for code
   - Paths are in `core.py`.
-- Transcription goes through `cutplan.transcribe` (word-level timestamps): Groq `whisper-large-v3`, prompted to stay verbatim, with ElevenLabs Scribe as the backup when Groq is down and `ELEVENLABS_API_KEY` is set. The output records which one ran under `provider`. The cut is transcribed a second time for QA; that transcript also drives the captions.
+- Transcription goes through `cutplan.transcribe` (word-level timestamps): Microsoft MAI-Transcribe through the Cutroom account, with Groq `whisper-large-v3` as the backup. Both keep retakes. The output records which one ran under `provider`. The cut is transcribed a second time for QA; that transcript also drives the captions.
   - The key is passed to curl through a temp config file. Never print it.
 - Work folder: each video lives in `videos/YYYY-MM-DD-<slug>/` inside the project (raw recording + `script.md` + research at the top, all editing work in `edit/`). Cut scripts read the raw file as `../<raw>.MOV`.
   - Put downloaded third-party media in the video's `external_assets/` with the `external_` prefix.

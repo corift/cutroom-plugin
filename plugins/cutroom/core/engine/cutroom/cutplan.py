@@ -26,16 +26,15 @@ VERBATIM = "Um, so, uh, I wanted to, I wanted to say, wait, let me start again. 
 
 def transcribe(media, out_json, prompt=""):
     """Word-timestamped transcript -> {"text", "words": [{"word", "start", "end"}], "provider"}.
-    Groq whisper-large-v3 with a verbatim prompt, so repeats and false starts stay in: GROQ_API_KEY, else the
-    signed-in Cutroom account. ElevenLabs Scribe (ELEVENLABS_API_KEY) steps in when Groq is unavailable.
+    The signed-in Cutroom account (Microsoft MAI-Transcribe, which keeps repeats and false starts), else Groq
+    whisper-large-v3 with a verbatim prompt when GROQ_API_KEY is set.
     Keys are never printed. `prompt` adds names and spellings for Groq."""
     with tempfile.TemporaryDirectory() as td:
         mp3 = os.path.join(td, "a.mp3")
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", media, "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3], check=True)
         ways = []
-        if os.environ.get("GROQ_API_KEY"): ways.append(lambda: _groq(mp3, td, prompt))
         if cutroom_site() and account.key(): ways.append(lambda: _hosted(mp3, td))
-        if os.environ.get("ELEVENLABS_API_KEY"): ways.append(lambda: _scribe(mp3, td))
+        if os.environ.get("GROQ_API_KEY"): ways.append(lambda: _groq(mp3, td, prompt))
         if not ways: raise RuntimeError("no transcription: sign in to Cutroom, or set GROQ_API_KEY")
         res, failed = None, []
         for way in ways:
@@ -58,15 +57,6 @@ def _curl_json(td, header, url, fields):
     cmd = ["curl", "-s", "-m", "600", "--retry", "2", "-K", cfg, url]
     for k, v in fields: cmd += ["-F" if k == "file" else "--form-string", f"{k}={v}"]
     return json.loads(subprocess.check_output(cmd))
-
-def _scribe(mp3, td):
-    model = os.environ.get("SCRIBE_MODEL", "scribe_v2")
-    res = _curl_json(td, f"xi-api-key: {os.environ['ELEVENLABS_API_KEY']}", "https://api.elevenlabs.io/v1/speech-to-text",
-                     [("model_id", model), ("language_code", "en"), ("timestamps_granularity", "word"),
-                      ("tag_audio_events", "false"), ("file", f"@{mp3}")])
-    if "words" not in res: raise RuntimeError(f"transcription failed: {str(res)[:300]}")
-    words = [{"word": w["text"], "start": w["start"], "end": w["end"]} for w in res["words"] if w.get("type") == "word"]
-    return {"text": res.get("text", ""), "words": words, "provider": f"elevenlabs/{model}"}
 
 def cutroom_site():
     return account.site()
