@@ -39,7 +39,7 @@ The CLI takes a Cutroom path (`projects/<project>/videos/<name>`) or the video f
    Share the review link (`list_reviews` on the Cutroom MCP server). The user leaves timestamped notes and presses **Send to Claude**; the command exits with them, which wakes you. Their notes are the approval: small changes, go ahead; a different plan, redo the storyboard and publish again.
 5. **Review gate**: publish the HTML edit live, no render: `node "$CUTROOM_CORE/bin/cutroom.mjs" publish live "projects/<project>/videos/<name>" <slug> --wait`, in the background. Each round of notes becomes the next version, published the same way, until the user says it's done. Render (`compose render`, then `publish render ... edit/<slug>_vN.mp4`) only when the user asks for the video file.
 6. **Final**: when a cut is approved or the user says it's done, run `node "$CUTROOM_CORE/bin/cutroom.mjs" final "projects/<project>/videos/<name>"` (every approved cut), or name the files: `final "<video folder>" edit/<slug>_vN.mp4`. Finished cuts land in the video's `final/` folder as `<slug>.mp4` with their caption and script. Tell the user the path.
-7. If the background wait was stopped, read the notes with the MCP tools instead: `list_reviews` (waiting notes per review), `get_review` (the notes with timestamps and what was said there), `review_events` (Send to Claude presses since a time).
+7. If the background wait was stopped, or the user says they left comments, read them with the MCP tools: `list_comments` (every open comment, with its video, variation, version and timestamp, sent or not), `get_review` (one review's comments, caption and script), `review_events` (Send to Claude presses since a time).
 
 ## Learning from notes
 
