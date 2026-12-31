@@ -24,7 +24,9 @@ const readJson = (file) => {
 
 const writeJson = (file, value) => {
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+  const draft = `${file}.${process.pid}.tmp`;
+  writeFileSync(draft, JSON.stringify(value, null, 2) + "\n");
+  renameSync(draft, file);
 };
 
 const inside = (base, abs) => {
@@ -212,6 +214,7 @@ export function cutroomFolders({
     const pending =
       index.legacy || existsSync(legacyAccount) || lstatOrNull(legacyProjects)?.isDirectory();
     if (!pending) return;
+    let changed = !!index.legacy || index.legacyOwner !== workspace;
     index.legacyOwner = workspace;
     mkdirSync(home, { recursive: true });
     for (const file of readdirSync(join(root, ".cutroom")))
@@ -225,6 +228,7 @@ export function cutroomFolders({
       if (marker?.workspace && marker.workspace !== workspace) return;
       writeJson(join(path, MARKER), { ...marker, project: slug, workspace });
       mine()[slug] = { path };
+      changed = true;
     };
     for (const [slug, entry] of Object.entries(index.legacy ?? {}))
       if (existsSync(entry.path)) claim(slug, entry.path);
@@ -240,6 +244,7 @@ export function cutroomFolders({
           } catch {}
         } else if (stat?.isDirectory()) claim(slug, path);
       }
+    if (!changed) return;
     delete index.legacy;
     markers.clear();
     save();
